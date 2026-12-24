@@ -456,6 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_leads_to_a_private_address_is_not_followed() {
+        // by its form `localtest` could be public; what it resolves to is not
+        let pins = Arc::new(Pins::default());
+        let at: Arc<[SocketAddr]> = Arc::new(["127.0.0.1:80".parse().unwrap()]);
+        pins.known.lock().unwrap().insert(("a.example.com".into(), 80), at);
+        let ask = |guarded| {
+            let r = Pinned { pins: pins.clone(), guarded, proxy: None };
+            let agent = Agent::with_parts(Config::default(), DefaultConnector::default(), r);
+            agent.get("http://a.example.com/").config().timeout_global(Some(Duration::from_secs(1))).build().call()
+        };
+        let refused = |r: Result<_, ureq::Error>| {
+            matches!(r, Err(ureq::Error::Other(e)) if matches!(e.downcast_ref(), Some(Error::Private)))
+        };
+        assert!(refused(ask(true)));
+        assert!(!refused(ask(false)));
+    }
+
+    #[test]
     fn pages_are_told_from_scripts() {
         assert!(is_html(b"text/html; charset=utf-8", b"var a"));
         assert!(is_html(b"", b"\xEF\xBB\xBF \n<!doctype html>"));
