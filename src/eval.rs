@@ -1575,6 +1575,14 @@ impl<'w> Eval<'w> {
             // two builds use one id: the one of this script, if it has one
             Some(all) => {
                 let own = all.iter().find(|&&m| self.w.modules[m as usize].func.is_some_and(|f| f.file == file));
+                // or one module, that a bundler put in many chunks
+                let own = own.or_else(|| {
+                    let of = |m: u32| &self.w.modules[m as usize].exports;
+                    let first = of(all[0]);
+                    let named = first.keys().any(|k| self.w.str(*k).len() > 3 && *k != self.w.k.default);
+                    let same = |m: u32| of(m).len() == first.len() && first.keys().all(|k| of(m).contains_key(k));
+                    (named && all.iter().all(|&m| same(m))).then_some(&all[0])
+                });
                 one(own.map_or(Val::Unknown, |m| Val::Module(*m)))
             }
             None => one(Val::Extern(self.w.names.get_or_intern(format!("{}#default", self.w.str(key))))),
@@ -1735,6 +1743,20 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// A text with its known pieces that follow each other made one.
+    fn merged(&self, t: &Text) -> Text {
+        let mut out = Text::new();
+        for p in t {
+            match (out.last_mut(), p) {
+                (Some(Part::Lit(a)), Part::Lit(b)) => {
+                    *a = self.w.names.get_or_intern([self.w.str(*a), self.w.str(*b)].concat());
+                }
+                _ => out.push(*p),
+            }
+        }
+        out
+    }
+
     /// `text.replace(pattern, with)`: read where the pattern is a string found
     /// in one known piece; another leaves the text, or makes it unknown.
     fn replaced(&self, t: &Text, pattern: Option<At>, with: Option<Vals>, env: &Env) -> Vals {
@@ -1754,7 +1776,7 @@ impl<'w> Eval<'w> {
             return one(Val::Str(t));
         }
         let from = match &self.eval(pattern, env)[..] {
-            [Val::Str(p)] => match p[..] {
+            [Val::Str(p)] => match self.merged(p)[..] {
                 [Part::Lit(a)] => a,
                 _ => return one(Val::Unknown),
             },
@@ -1767,7 +1789,7 @@ impl<'w> Eval<'w> {
         for w in &with {
             let mut made = Text::new();
             let mut done = from.is_empty();
-            for p in t {
+            for p in &self.merged(t) {
                 match p {
                     Part::Lit(a) if !done && self.w.str(*a).contains(from) => {
                         done = true;
