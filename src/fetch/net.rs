@@ -1,0 +1,464 @@
+//! One request, and where it may go.
+
+use std::{
+    collections::HashMap,
+    io::Read as _,
+    net::{SocketAddr, ToSocketAddrs as _},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ureq::{
+    Agent, Proxy,
+    config::Config,
+    http::Uri,
+    tls::TlsConfig,
+    unversioned::{
+        resolver::{ResolvedSocketAddrs, Resolver},
+        transport::{DefaultConnector, NextTimeout},
+    },
+};
+use url::Url;
+
+use super::{
+    Options, REDIRECTS,
+    site::{Rules, is_private, private_host, same_host},
+};
+
+/// What went wrong with a request.
+#[derive(Debug, Clone)]
+pub enum Error {
+    /// A public page's request to a private address.
+    Private,
+    OutOfScope(String),
+    /// No request is left to the page.
+    Spent,
+    /// The time for the whole run is over.
+    Late,
+    Other(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Private => f.write_str("a public page's request to a private address"),
+            Self::OutOfScope(to) => write!(f, "redirect to {to}: out of scope"),
+            Self::Spent => f.write_str("request limit for the page reached"),
+            Self::Late => f.write_str("the time limit was reached"),
+            Self::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Every host's addresses, looked up once. What an address was judged by is
+/// what is connected to: a name that answers differently the second time
+/// changes nothing.
+#[derive(Debug, Default)]
+struct Pins {
+    known: Mutex<HashMap<(String, u16), Arc<[SocketAddr]>>>,
+}
+
+impl Pins {
+    fn find(&self, host: &str, port: u16, within: Duration) -> std::io::Result<Arc<[SocketAddr]>> {
+        let key = (host.trim_matches(['[', ']']).to_ascii_lowercase(), port);
+        if let Some(a) = self.known.lock().expect("no holder panics").get(&key) {
+            return Ok(a.clone());
+        }
+        // the system's resolver has no time limit of its own
+        let (send, wait) = mpsc::sync_channel(1);
+        let name = key.clone();
+        thread::spawn(move || {
+            let _ = send.send(name.to_socket_addrs().map(Iterator::collect::<Vec<_>>));
+        });
+        let found = wait
+            .recv_timeout(within)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "looking up the host took too long"))??;
+        // two that asked at once agree on the first answer
+        Ok(self.known.lock().expect("no holder panics").entry(key).or_insert_with(|| found.into()).clone())
+    }
+}
+
+/// Resolves by the pins; a guarded one gives no private address.
+#[derive(Debug)]
+struct Pinned {
+    pins: Arc<Pins>,
+    guarded: bool,
+    proxy: Option<(String, u16)>,
+}
+
+impl Resolver for Pinned {
+    fn resolve(&self, uri: &Uri, _: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            Some(s) if s.starts_with("socks") => 1080,
+            _ => 80,
+        });
+        let within = if timeout.after.is_not_happening() { Duration::from_secs(60) } else { *timeout.after };
+        let found = self.pins.find(host, port, within)?;
+        // the user named the proxy: it may be on this machine
+        let proxy = self.proxy.as_ref().is_some_and(|(h, p)| h.eq_ignore_ascii_case(host) && *p == port);
+        let mut out = self.empty();
+        let allowed = found.iter().filter(|a| proxy || !self.guarded || !is_private(a.ip()));
+        allowed.take(16).for_each(|a| out.push(*a));
+        if out.is_empty() {
+            return Err(if found.is_empty() { ureq::Error::HostNotFound } else { ureq::Error::Other(Box::new(Error::Private)) });
+        }
+        Ok(out)
+    }
+}
+
+/// Keeps requests to one host apart.
+#[derive(Debug, Default)]
+struct Pace {
+    due: Mutex<HashMap<String, Instant>>,
+}
+
+impl Pace {
+    /// Waits for the host's next turn. `false` if that is after `until`.
+    fn wait(&self, u: &Url, apart: Duration, until: Option<Instant>) -> bool {
+        if apart.is_zero() {
+            return true;
+        }
+        let host = format!("{}:{}", u.host_str().unwrap_or_default(), u.port_or_known_default().unwrap_or_default());
+        let now = Instant::now();
+        let turn = {
+            let mut due = self.due.lock().expect("no holder panics");
+            let at = due.entry(host).or_insert(now);
+            let turn = (*at).max(now);
+            if until.is_some_and(|d| turn >= d) {
+                return false;
+            }
+            *at = turn + apart;
+            turn
+        };
+        thread::sleep(turn.saturating_duration_since(now));
+        true
+    }
+}
+
+/// An answer.
+#[derive(Clone, Debug)]
+pub struct Got {
+    pub text: Arc<str>,
+    /// Where it was found, after redirects.
+    pub at: Url,
+    pub truncated: bool,
+    /// The connection was to a private address.
+    pub private: bool,
+}
+
+/// Sends requests. Connections for private pages are pooled apart, so that
+/// one never carries a public page's request.
+pub struct Client {
+    guarded: Agent,
+    open: Agent,
+    pins: Arc<Pins>,
+    pace: Pace,
+    proxied: bool,
+    options: Options,
+    cache: Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// By address, and by whether it was asked with the user's headers and
+    /// for a private page.
+    kept: HashMap<(String, bool, bool), Got>,
+    size: usize,
+}
+
+/// Bytes of scripts kept for other pages.
+const CACHE: usize = 128 << 20;
+
+impl Client {
+    pub fn new(options: Options) -> Result<Self, String> {
+        let proxy = match &options.proxy {
+            Some(p) => Some(Proxy::new(p).map_err(|_| "want an http, https, socks5 or socks5h URL".to_owned())?),
+            None => Proxy::try_from_env(),
+        };
+        let pins = Arc::new(Pins::default());
+        let agent = |guarded| {
+            let config = Agent::config_builder()
+                .proxy(proxy.clone())
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .max_idle_connections_per_host(4)
+                .tls_config(TlsConfig::builder().disable_verification(options.insecure).build())
+                .build();
+            let named = proxy.as_ref().map(|p| (p.host().to_owned(), p.port()));
+            Agent::with_parts(config, DefaultConnector::default(), Pinned { pins: pins.clone(), guarded, proxy: named })
+        };
+        Ok(Self {
+            guarded: agent(true),
+            open: agent(false),
+            proxied: proxy.is_some(),
+            pins: pins.clone(),
+            pace: Pace::default(),
+            cache: Mutex::default(),
+            options,
+        })
+    }
+
+    fn left(&self) -> Result<Duration, Error> {
+        match self.options.deadline {
+            None => Ok(self.options.timeout),
+            Some(d) => match d.saturating_duration_since(Instant::now()) {
+                Duration::ZERO => Err(Error::Late),
+                left => Ok(left.min(self.options.timeout)),
+            },
+        }
+    }
+
+    /// Whether an address is private: by its form, or by where its name
+    /// leads. Behind a proxy only the form can tell.
+    pub fn reaches_private(&self, u: &Url) -> Result<bool, Error> {
+        if private_host(u) {
+            return Ok(true);
+        }
+        if self.proxied {
+            return Ok(false);
+        }
+        let host = u.host_str().unwrap_or_default();
+        let found = self
+            .pins
+            .find(host, u.port_or_known_default().unwrap_or(80), self.left()?)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(found.iter().any(|a| is_private(a.ip())))
+    }
+
+    /// Fetches a script for a page, or the page itself, within a number of
+    /// requests, redirects included. Gives how many were made.
+    pub fn get(&self, rules: &Rules, u: &Url, limit: usize, allowed: usize, page: bool) -> (usize, Result<Got, Error>) {
+        if allowed == 0 {
+            return (0, Err(Error::Spent));
+        }
+        let key = (u.as_str().to_owned(), rules.trusted(u), rules.private);
+        if !page && let Some(got) = self.cache.lock().expect("no holder panics").kept.get(&key) {
+            let mut got = got.clone();
+            if got.text.len() > limit {
+                got.text = cut(&got.text, limit).into();
+                got.truncated = true;
+            }
+            // counted all the same, so that a page reads the same scripts
+            // whichever page came first
+            return (1, Ok(got));
+        }
+        let mut asked = 0;
+        let got = self.follow(rules, u, limit, allowed, page, &mut asked);
+        if !page
+            && let Ok(got) = &got
+            // what one page's budget cut short is not what the next would read
+            && (!got.truncated || limit >= self.options.max_script)
+        {
+            let mut cache = self.cache.lock().expect("no holder panics");
+            if cache.size + got.text.len() <= CACHE && !cache.kept.contains_key(&key) {
+                cache.size += got.text.len();
+                cache.kept.insert(key, got.clone());
+            }
+        }
+        (asked, got)
+    }
+
+    fn follow(
+        &self,
+        rules: &Rules,
+        from: &Url,
+        limit: usize,
+        allowed: usize,
+        page: bool,
+        asked: &mut usize,
+    ) -> Result<Got, Error> {
+        let mut at = from.clone();
+        // a page's own address decides where it may lead
+        let private = if page { self.reaches_private(&at)? } else { rules.private };
+        loop {
+            if !private && private_host(&at) {
+                return Err(Error::Private);
+            }
+            if *asked >= allowed {
+                return Err(Error::Spent);
+            }
+            if !self.pace.wait(&at, self.options.apart, self.options.deadline) {
+                return Err(Error::Late);
+            }
+            *asked += 1;
+            let mut res = self.ask(rules, &at, private)?;
+            let status = res.status();
+            if status.is_redirection()
+                && let Some(to) = res.headers().get("location")
+            {
+                let to = String::from_utf8_lossy(to.as_bytes()).into_owned();
+                let Ok(mut to) = at.join(&to) else { return Err(Error::Other(format!("redirect to {to:?}"))) };
+                if to.fragment().is_none() {
+                    to.set_fragment(at.fragment());
+                }
+                if *asked > REDIRECTS {
+                    return Err(Error::Other("too many redirects".into()));
+                }
+                if if page { !rules.may_lead(&to) } else { !rules.in_scope(&to) } {
+                    return Err(Error::OutOfScope(shown(&to)));
+                }
+                at = to;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(Error::Other(status.to_string()));
+            }
+            let kind = res.headers().get("content-type").map(|v| v.as_bytes().to_ascii_lowercase()).unwrap_or_default();
+            let mut body = Vec::new();
+            let mut reader = res.body_mut().as_reader().take(limit as u64 + 1);
+            reader.read_to_end(&mut body).map_err(|e| Error::Other(e.to_string()))?;
+            let truncated = body.len() > limit;
+            body.truncate(limit);
+            if !page && is_html(&kind, &body) {
+                // what many servers answer every path they do not know with
+                return Err(Error::Other("answered with a page, not a script".into()));
+            }
+            let text = match String::from_utf8(body) {
+                Ok(s) => s.into(),
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into(),
+            };
+            let private = if page { self.reaches_private(&at)? } else { private };
+            return Ok(Got { text, at, truncated, private });
+        }
+    }
+
+    fn ask(&self, rules: &Rules, at: &Url, private: bool) -> Result<ureq::http::Response<ureq::Body>, Error> {
+        let mut bare = at.clone();
+        let _ = bare.set_username("");
+        let _ = bare.set_password(None);
+        bare.set_fragment(None);
+        let agent = if private { &self.open } else { &self.guarded };
+        let mut req = agent.get(bare.as_str());
+        let mut agent_given = false;
+        if rules.trusted(at) {
+            let mut signed = false;
+            for (name, value) in &self.options.headers {
+                agent_given |= name.eq_ignore_ascii_case("user-agent");
+                signed |= name.eq_ignore_ascii_case("authorization");
+                req = req.header(name, value);
+            }
+            if !signed && !at.username().is_empty() {
+                let user = percent(at.username());
+                let pass = percent(at.password().unwrap_or_default());
+                req = req.header("authorization", format!("Basic {}", base64(format!("{user}:{pass}").as_bytes())));
+            }
+        }
+        if let Some(host) = &self.options.host
+            && same_host(at, &rules.given)
+        {
+            req = req.header("host", host);
+        }
+        if !agent_given {
+            req = req.header("user-agent", &self.options.user_agent);
+        }
+        let left = self.left()?;
+        req.config().timeout_global(Some(left)).build().call().map_err(|e| match e {
+            ureq::Error::Other(e) if e.downcast_ref::<Error>().is_some() => Error::Private,
+            ureq::Error::Timeout(_) if self.left().is_err() => Error::Late,
+            ureq::Error::Timeout(_) => Error::Other(format!("no answer within {left:.0?}")),
+            e => Error::Other(e.to_string()),
+        })
+    }
+}
+
+/// An address as messages and script names give it: without a password.
+#[must_use]
+pub fn shown(u: &Url) -> String {
+    let mut u = u.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.into()
+}
+
+/// The start of a text, cut at a character.
+pub fn cut(s: &str, at: usize) -> &str {
+    &s[..s.floor_char_boundary(at)]
+}
+
+/// Whether an answer is a page. JavaScript starts with `<` only in `<!--`.
+fn is_html(kind: &[u8], body: &[u8]) -> bool {
+    if memchr::memmem::find(kind, b"text/html").is_some() {
+        return true;
+    }
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body).trim_ascii_start();
+    body.starts_with(b"<") && !body.starts_with(b"<!--")
+}
+
+fn percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn base64(b: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() { DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// Bounds how many of something run at once.
+pub struct Slots {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Slots {
+    #[must_use]
+    pub fn new(n: usize) -> Self {
+        Self { free: Mutex::new(n), freed: Condvar::new() }
+    }
+
+    pub fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Back<'a>(&'a Slots);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                *self.0.free.lock().expect("no holder panics") += 1;
+                self.0.freed.notify_one();
+            }
+        }
+        {
+            let mut free = self.free.lock().expect("no holder panics");
+            while *free == 0 {
+                free = self.freed.wait(free).expect("no holder panics");
+            }
+            *free -= 1;
+        }
+        let _back = Back(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_is_padded() {
+        assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
+    fn pages_are_told_from_scripts() {
+        assert!(is_html(b"text/html; charset=utf-8", b"var a"));
+        assert!(is_html(b"", b"\xEF\xBB\xBF \n<!doctype html>"));
+        assert!(!is_html(b"text/javascript", b"<!-- old\nvar a"));
+    }
+}

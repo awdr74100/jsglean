@@ -269,7 +269,7 @@ impl<'w> Eval<'w> {
 
     /// Whether the steps allowed are used up.
     pub fn spent(&self) -> bool {
-        self.steps.get() > self.limit.get()
+        self.steps.get() > self.limit.get() || self.w.stopped()
     }
 
     /// The values an expression can have.

@@ -1,5 +1,7 @@
 //! All the scripts of a page, and how they name each other's values.
 
+use std::sync::{Arc, atomic::AtomicBool};
+
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -55,6 +57,8 @@ pub enum Role {
 
 /// The scripts, linked.
 pub struct World {
+    /// Set to end the search: what is not finished by then is left out.
+    pub stop: Arc<AtomicBool>,
     pub scripts: Vec<Script>,
     pub names: Names,
     pub k: Keys,
@@ -83,11 +87,18 @@ pub struct World {
 }
 
 impl World {
+    /// Whether the search is to end now.
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Links scripts to each other.
-    pub fn new(scripts: Vec<Script>, names: Names) -> Self {
+    pub fn new(scripts: Vec<Script>, names: Names, imports: &[(String, String)]) -> Self {
         let k = Keys::new(&names);
         let mut w = Self {
-            files: scripts.iter().enumerate().map(|(i, s)| (s.url.clone(), i as u32)).collect(),
+            stop: Arc::default(),
+            files: files(&scripts, imports),
             scripts,
             names,
             k,
@@ -186,6 +197,7 @@ impl World {
     }
 
     /// The script an import names.
+    #[must_use]
     pub fn file(&self, from: u32, spec: Atom) -> Option<u32> {
         let spec = self.str(spec);
         let base = &self.scripts[from as usize].url;
@@ -479,4 +491,16 @@ impl Script {
         let writes = self.member_writes.iter().filter(|w| is(w.write.func, w.object, 1));
         calls.map(|s| s.func).chain(writes.map(|w| w.write.func)).collect()
     }
+}
+
+/// Every script by its address, and by what an import map calls it.
+fn files(scripts: &[Script], imports: &[(String, String)]) -> FxHashMap<Box<str>, u32> {
+    let mut out: FxHashMap<Box<str>, u32> =
+        scripts.iter().enumerate().map(|(i, s)| (s.url.clone(), i as u32)).collect();
+    for (name, to) in imports {
+        if let Some(&i) = out.get(to.as_str()) {
+            out.entry(name.as_str().into()).or_insert(i);
+        }
+    }
+    out
 }

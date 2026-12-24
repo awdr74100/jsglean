@@ -29,7 +29,7 @@ const HANDED: usize = 2;
 const CHUNK: usize = 512;
 
 /// A request's method.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Method {
     Get,
     Post,
@@ -201,6 +201,10 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         }
         add(&mut callers, more);
     }
+    if w.stopped() {
+        // without every caller known, a route could be told wrong
+        return (Vec::new(), FxHashSet::default());
+    }
     let owner: FxHashMap<At, Id> = sites.iter().copied().collect();
     let finder =
         Finder { w, sending: sending(w, &sites, &callers, &owner), callers, rewrites: rewrites(&eval(), w, &sites), evidence: evidence(w), chained: chained(w, &sites) };
@@ -211,11 +215,17 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
             let e = &eval();
             let mut out = Vec::new();
             for &(at, _) in sites {
+                if w.stopped() {
+                    break;
+                }
                 let mut one = Vec::new();
                 let mut used = SmallVec::new();
                 let mut ways = 0;
                 e.restart(if finder.likely(at) { STEPS } else { FEW });
                 finder.expand(e, at, false, &mut Vec::new(), WAYS, &mut ways, &mut one, &mut used);
+                if w.stopped() {
+                    break; // what a search cut short found may be wrong
+                }
                 if !one.is_empty() {
                     out.push((one, used, false));
                     continue;
@@ -226,7 +236,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                 ways = 0;
                 used.clear();
                 finder.expand(e, at, true, &mut Vec::new(), WAYS, &mut ways, &mut one, &mut used);
-                if !one.is_empty() {
+                if !one.is_empty() && !w.stopped() {
                     used.insert(0, at);
                     out.push((one, used, true));
                 }
@@ -237,7 +247,9 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         .collect();
     let used: FxHashSet<At> =
         found.iter().filter(|(_, _, opaque)| !opaque).flat_map(|(_, u, _)| u.iter().copied()).collect();
-    found.retain(|(_, u, opaque)| !opaque || !used.contains(&u[0]));
+    // with sites left unread, who sends for whom is not known
+    let whole = !w.stopped();
+    found.retain(|(_, u, opaque)| !opaque || whole && !used.contains(&u[0]));
     let mut all: Vec<Found> = found.into_iter().flat_map(|(f, _, _)| f).collect();
     all.extend(apis::find(w, &eval(), &sites));
     all.sort_by_key(|f| f.at);
@@ -246,6 +258,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         .scripts
         .par_iter()
         .enumerate()
+        .filter(|_| !w.stopped())
         .map(|(file, s)| {
             let e = eval();
             let mut inner = FxHashSet::default();
@@ -672,11 +685,25 @@ fn evidence(w: &World) -> FxHashSet<Identity> {
     let mut out = FxHashSet::default();
     for (file, s) in w.scripts.iter().enumerate() {
         for n in &s.nodes {
-            let Node::Member(o, key) = *n else { continue };
-            let Node::Member(o, i) = s.node(o) else { continue };
-            if i == w.k.interceptors && matches!(w.str(key), "request" | "response")
-                || i == w.k.defaults && matches!(w.str(key), "headers" | "baseURL" | "withCredentials" | "timeout")
-            {
+            let client = match *n {
+                Node::Member(o, key) => {
+                    let Node::Member(o, i) = s.node(o) else { continue };
+                    let known = i == w.k.interceptors && matches!(w.str(key), "request" | "response")
+                        || i == w.k.defaults
+                            && matches!(w.str(key), "headers" | "baseURL" | "withCredentials" | "timeout");
+                    known.then_some(o)
+                }
+                // what makes clients with a base is one itself
+                Node::Call(c, args) => {
+                    let Node::Member(o, name) = s.node(c) else { continue };
+                    let given = s.list(args).first().map(|&a| s.node(a));
+                    let based = |l| s.entries(l).iter().any(|p| matches!(w.str(p.key), "baseURL" | "baseUrl" | "prefixUrl"));
+                    (matches!(w.str(name), "create" | "extend") && matches!(given, Some(Node::Object(l)) if based(l)))
+                        .then_some(o)
+                }
+                _ => None,
+            };
+            if let Some(o) = client {
                 e.restart(STEPS);
                 for v in e.eval(At { file: file as u32, id: o }, &None) {
                     out.extend(e.identity(&v));
@@ -893,7 +920,7 @@ impl Finder<'_> {
             let limit = if good { limit.min(*ways + ENOUGH) } else { limit };
             let mut whole = true;
             for &(call, is_new) in &self.callers[&f] {
-                if *ways > if out.is_empty() && !good { limit.min(VAIN) } else { limit } {
+                if self.w.stopped() || *ways > if out.is_empty() && !good { limit.min(VAIN) } else { limit } {
                     whole = false;
                     break;
                 }
