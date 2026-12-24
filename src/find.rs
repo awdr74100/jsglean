@@ -942,6 +942,7 @@ impl Finder<'_> {
 
     /// Reads the request a call sends, through each way its function is
     /// called if it takes that to know it.
+    #[allow(clippy::too_many_arguments, reason = "the state of one search, which calls itself")]
     fn expand(
         &self,
         e: &Eval,

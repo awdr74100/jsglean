@@ -1,7 +1,8 @@
 //! Every case of the reference suite, and what is read of it.
 //!
 //! `routes` and `partial` are what is expected. Where that is not what
-//! jsroutes v0.2.0 gave, `reference` holds what it was. After a change that is
+//! jsroutes v0.2.0 gave, `reference` holds what it was; the last cases were
+//! written for this program and have none. After a change that is
 //! meant to change them: `JSGLEAN_BLESS=1 cargo test --test conformance`, and
 //! read the difference.
 

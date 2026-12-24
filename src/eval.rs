@@ -177,6 +177,9 @@ pub enum Identity {
 
 type Opens = SmallVec<[At; 2]>;
 
+/// What was read for one request: by place, frame and position.
+type Local = FxHashMap<(At, *const Frame, u32), (Vals, Opens, Env)>;
+
 /// An evaluator. One belongs to one thread.
 pub struct Eval<'w> {
     pub w: &'w World,
@@ -190,7 +193,7 @@ pub struct Eval<'w> {
     memo: RefCell<FxHashMap<At, (Vals, Opens)>>,
     /// The same for one request, by environment too. Each entry holds its
     /// environment, so an address stands for one frame only.
-    local: RefCell<FxHashMap<(At, *const Frame, u32), (Vals, Opens, Env)>>,
+    local: RefCell<Local>,
     /// How often evaluation was cut short: what was then found is not kept.
     cuts: Cell<u32>,
     /// Every call bound in the search under way, for what was made before one
@@ -584,10 +587,8 @@ impl<'w> Eval<'w> {
             if !and && !out.is_empty() && matches!(&b[..], [Val::Str(t)] if t.is_empty()) {
                 return out;
             }
-            if !and && out.iter().any(blank) {
-                if let [Val::Str(_)] = &b[..] {
-                    out.retain(|v| !blank(v))
-                }
+            if !and && matches!(b[..], [Val::Str(_)]) {
+                out.retain(|v| !blank(v));
             }
             b.into_iter().for_each(|v| add(&mut out, v));
         }
@@ -600,9 +601,11 @@ impl<'w> Eval<'w> {
             Val::Undef | Val::Null | Val::Unset => Some(false),
             Val::Bool(b) => Some(*b),
             Val::Str(t) => {
-                if t.iter().any(|p| matches!(p, Part::Lit(a) if !matches!(self.w.str(*a), "" | "0"))) {
-                    Some(true)
-                } else if t.iter().any(|p| matches!(p, Part::Origin | Part::Host | Part::Protocol | Part::Page)) {
+                if t.iter().any(|p| match p {
+                    Part::Lit(a) => !matches!(self.w.str(*a), "" | "0"),
+                    Part::Origin | Part::Host | Part::Protocol | Part::Page => true,
+                    _ => false,
+                }) {
                     Some(true)
                 } else if t.iter().any(|p| !matches!(p, Part::Lit(_))) {
                     None

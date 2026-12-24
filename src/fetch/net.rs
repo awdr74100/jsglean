@@ -53,12 +53,15 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A host's name and port.
+type Host = (String, u16);
+
 /// Every host's addresses, looked up once. What an address was judged by is
 /// what is connected to: a name that answers differently the second time
 /// changes nothing.
 #[derive(Debug, Default)]
 struct Pins {
-    known: Mutex<HashMap<(String, u16), Arc<[SocketAddr]>>>,
+    known: Mutex<HashMap<Host, Arc<[SocketAddr]>>>,
 }
 
 impl Pins {
