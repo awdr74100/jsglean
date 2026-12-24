@@ -14,11 +14,13 @@ use crate::{
 
 /// How many calls deep a wrapper is followed.
 const WRAPS: usize = 8;
-/// Calls one request is read through, at most.
-const WAYS: usize = 4000;
+/// Steps one request is read in, through all its calls.
+const WAYS: usize = 20_000_000;
+/// The same once what is known makes a route already.
+const ENOUGH: usize = 400_000;
 /// The same while none of them has led to a route: `map.get(key)` looks like
 /// a request until every call has been read.
-const VAIN: usize = 150;
+const VAIN: usize = 60_000;
 /// How many hands a function is followed through.
 const HANDED: usize = 2;
 /// Calls one evaluator reads. Fixed, so that what it remembers, and with it
@@ -199,7 +201,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         Finder { w, sending: sending(w, &sites, &callers, &owner), callers, rewrites: rewrites(&eval(), w, &sites), evidence: evidence(w) };
 
     let mut found: Vec<(Vec<Found>, SmallVec<[At; 2]>, bool)> = sites
-        .par_chunks(CHUNK)
+        .par_chunks(CHUNK / 32)
           .map(|sites| {
             let e = &eval();
             let mut out = Vec::new();
@@ -208,7 +210,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                 let mut used = SmallVec::new();
                 let mut ways = 0;
                 e.restart(if finder.likely(at) { STEPS } else { FEW });
-                finder.expand(e, at, false, &mut Vec::new(), &mut ways, &mut one, &mut used);
+                finder.expand(e, at, false, &mut Vec::new(), WAYS, &mut ways, &mut one, &mut used);
                 if !one.is_empty() {
                     out.push((one, used, false));
                     continue;
@@ -218,7 +220,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                 e.restart(FEW);
                 ways = 0;
                 used.clear();
-                finder.expand(e, at, true, &mut Vec::new(), &mut ways, &mut one, &mut used);
+                finder.expand(e, at, true, &mut Vec::new(), WAYS, &mut ways, &mut one, &mut used);
                 if !one.is_empty() {
                     used.insert(0, at);
                     out.push((one, used, true));
@@ -454,7 +456,7 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
             if d != k.defaults {
                 continue;
             }
-            e.restart(FEW);
+            e.restart(STEPS);
             for v in e.eval(at(o), &None) {
                 if let Some(id) = e.identity(&v) {
                     out.entry(id).or_default().bases.push(at(m.write.value));
@@ -475,7 +477,7 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
         if r != k.request || i != k.interceptors {
             continue;
         }
-        e.restart(FEW);
+        e.restart(STEPS);
         let Some(&f) = s.list(args).first() else { continue };
         let mut base = None;
         let mut prefix: Option<Text> = None;
@@ -563,7 +565,7 @@ fn evidence(w: &World) -> FxHashSet<Identity> {
             if i == w.k.interceptors && matches!(w.str(key), "request" | "response")
                 || i == w.k.defaults && matches!(w.str(key), "headers" | "baseURL" | "withCredentials" | "timeout")
             {
-                e.restart(FEW);
+                e.restart(STEPS);
                 for v in e.eval(At { file: file as u32, id: o }, &None) {
                     out.extend(e.identity(&v));
                 }
@@ -613,7 +615,7 @@ fn rewrites(e: &Eval, w: &World, sites: &[(At, Id)]) -> Vec<Text> {
         if f.param_syms.first() != Some(&sym) {
             continue;
         }
-        e.restart(FEW);
+        e.restart(STEPS);
         let func = At { file: at.file, id: func };
         let env = e.frame(func, Args::Given(vec![smallvec![Val::Request], smallvec![Val::Unknown]]), None, None);
         for v in e.eval(At { file: at.file, id: arg }, &env) {
@@ -664,15 +666,15 @@ impl Finder<'_> {
         sink: At,
         opaque: bool,
         binds: &mut Vec<Bind>,
+        limit: usize,
         ways: &mut usize,
         out: &mut Vec<Found>,
         used: &mut SmallVec<[At; 2]>,
     ) {
-        // a way that takes many steps counts for as many
-        *ways += 1 + e.taken() / 1000;
         let env = environment(e, binds);
         e.opens.borrow_mut().clear();
         let requests = if opaque { self.opaque(e, sink, &env) } else { self.requests(e, sink, &env) };
+        *ways += e.taken() + 50;
         if requests.is_empty() {
             return;
         }
@@ -684,16 +686,26 @@ impl Finder<'_> {
         if let Some(f) = open
             && binds.len() < WRAPS
         {
+            // what is known already is a route, if a less exact one: a search
+            // that takes too long ends with it
+            let good = requests.iter().any(|r| {
+                !r.bare && !r.methods.contains(&None) && shape::route(self.w, &r.url).is_some()
+            });
+            let limit = if good { limit.min(*ways + ENOUGH) } else { limit };
+            let mut whole = true;
             for &(call, is_new) in &self.callers[&f] {
-                if *ways > if out.is_empty() { VAIN } else { WAYS } {
-                    return;
+                if *ways > if out.is_empty() && !good { limit.min(VAIN) } else { limit } {
+                    whole = false;
+                    break;
                 }
                 e.restart(STEPS);
                 binds.push(Bind { func: f, call, is_new });
-                self.expand(e, sink, opaque, binds, ways, out, used);
+                self.expand(e, sink, opaque, binds, limit, ways, out, used);
                 binds.pop();
             }
-            return;
+            if whole || !good {
+                return;
+            }
         }
         let shapes: Vec<Option<Shape>> = requests.iter().map(|r| shape::route(self.w, &r.url)).collect();
         // `base ? base + path : path`: with a base not known, path alone is
@@ -1245,7 +1257,9 @@ impl Finder<'_> {
                 if matches!(v, Val::Client(_) | Val::Str(_) | Val::Array(_) | Val::Unreadable) {
                     continue;
                 }
-                if let Some(c) = &made {
+                if let Some(c) = &made
+                    && !e.identity(&v).is_some_and(|i| e.overrides.is_some_and(|o| o.contains_key(&i)))
+                {
                     // wretch(…).url(path).post(body)
                     if let (true, Some(m), Base::Known(b)) = (c.whole, verb, &c.base) {
                         requests.push(Request::new(b.clone(), smallvec![Some(m)]));

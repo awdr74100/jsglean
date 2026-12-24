@@ -816,6 +816,22 @@ impl<'w> Eval<'w> {
 
     /// An exported value: names have their last values.
     fn last(&self, at: At) -> Vals {
+        let v = self.ended(at);
+        // module.exports = require(other), whose exports are a value
+        if let [Val::Module(m)] = v[..]
+            && let Some(whole) = self.w.modules[m as usize].whole
+            && whole != at
+            && self.depth.get() < DEEP
+        {
+            self.depth.set(self.depth.get() + 1);
+            let v = self.last(whole);
+            self.depth.set(self.depth.get() - 1);
+            return v;
+        }
+        v
+    }
+
+    fn ended(&self, at: At) -> Vals {
         match self.w.node(at) {
             Node::Ref(sym) => {
                 let id = At { file: at.file, id: sym };
