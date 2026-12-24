@@ -1,0 +1,1161 @@
+//! Finds the requests scripts send.
+
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::{SmallVec, smallvec};
+
+use crate::{
+    eval::*,
+    ir::*,
+    literal,
+    shape::{self, Shape},
+    world::World,
+};
+
+/// How many calls deep a wrapper is followed.
+const WRAPS: usize = 8;
+/// Calls one request is read through, at most.
+const WAYS: usize = 4000;
+/// The same while none of them has led to a route: `map.get(key)` looks like
+/// a request until every call has been read.
+const VAIN: usize = 150;
+/// Calls one evaluator reads. Fixed, so that what it remembers, and with it
+/// the result, does not depend on the machine.
+const CHUNK: usize = 512;
+
+/// A request's method.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+impl Method {
+    /// The method a string names.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            _ if s.eq_ignore_ascii_case("get") => Self::Get,
+            _ if s.eq_ignore_ascii_case("post") => Self::Post,
+            _ if s.eq_ignore_ascii_case("put") => Self::Put,
+            _ if s.eq_ignore_ascii_case("patch") => Self::Patch,
+            _ if s.eq_ignore_ascii_case("delete") => Self::Delete,
+            _ if s.eq_ignore_ascii_case("head") => Self::Head,
+            _ if s.eq_ignore_ascii_case("options") => Self::Options,
+            _ => return None,
+        })
+    }
+
+    /// The verb a client's method is named for.
+    fn verb(s: &str) -> Option<Self> {
+        match s {
+            "del" => Some(Self::Delete),
+            "getJSON" => Some(Self::Get),
+            _ if s.bytes().all(|b| b.is_ascii_lowercase()) || s.bytes().all(|b| b.is_ascii_uppercase()) => {
+                Self::parse(s)
+            }
+            _ => None,
+        }
+    }
+
+    /// As it is sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+        }
+    }
+
+    /// Whether a client takes a body before its options for it.
+    fn has_body(self) -> bool {
+        matches!(self, Self::Post | Self::Put | Self::Patch)
+    }
+}
+
+/// A route the scripts call.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub shape: Shape,
+    pub method: Option<Method>,
+    /// Where the request is written: the outermost call that gives its path.
+    pub at: At,
+    pub body: Vec<String>,
+    /// The strings its address is made of.
+    pub from: Text,
+}
+
+/// A request, before its address is read.
+struct Request {
+    url: Text,
+    methods: SmallVec<[Option<Method>; 1]>,
+    body: Vec<String>,
+    query: Vec<String>,
+    /// Told to be a request only by its look.
+    guess: bool,
+}
+
+/// A call of a function being read.
+#[derive(Clone, Copy)]
+struct Bind {
+    func: At,
+    call: At,
+    is_new: bool,
+}
+
+/// Where each function is called.
+type Callers = FxHashMap<At, Vec<(At, bool)>>;
+
+struct Finder<'w> {
+    w: &'w World,
+    callers: Callers,
+    /// Functions a request is sent from, however far down.
+    sending: FxHashSet<At>,
+    rewrites: Vec<Text>,
+}
+
+/// Finds every route in a page's scripts, and the strings they are made of.
+pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
+    let sites: Vec<(At, Id)> = w
+        .scripts
+        .iter()
+        .enumerate()
+        .flat_map(|(f, s)| s.sites.iter().map(move |x| (At { file: f as u32, id: x.node }, x.func)))
+        .collect();
+    let overrides = overrides(w, &sites);
+    let changed = changed(w);
+    let eval = || {
+        let mut e = Eval::new(w);
+        e.overrides = Some(&overrides);
+        e.changed = Some(&changed);
+        e
+    };
+
+    // who calls whom
+    let calls: Vec<(At, At, bool)> = sites
+        .par_chunks(CHUNK)
+          .map(|sites| {
+            let e = &eval();
+            let mut out = Vec::new();
+            for &(at, _) in sites {
+                e.restart(FEW);
+                callees(e, at, &mut out);
+            }
+            out
+        })
+        .flatten_iter()
+        .collect();
+    let mut callers = Callers::default();
+    for (f, call, is_new) in calls {
+        callers.entry(f).or_default().push((call, is_new));
+    }
+    for c in callers.values_mut() {
+        c.sort_unstable();
+        c.dedup();
+    }
+    let owner: FxHashMap<At, Id> = sites.iter().copied().collect();
+    let finder =
+        Finder { w, sending: sending(w, &sites, &callers, &owner), callers, rewrites: rewrites(&eval(), w, &sites) };
+
+    let mut found: Vec<(Vec<Found>, SmallVec<[At; 2]>, bool)> = sites
+        .par_chunks(CHUNK)
+          .map(|sites| {
+            let e = &eval();
+            let mut out = Vec::new();
+            for &(at, _) in sites {
+                let mut one = Vec::new();
+                let mut used = SmallVec::new();
+                let mut ways = 0;
+                e.restart(if finder.likely(at) { STEPS } else { FEW });
+                finder.expand(e, at, &mut Vec::new(), &mut ways, &mut one, &mut used);
+                if !one.is_empty() {
+                    out.push((one, used, false));
+                    continue;
+                }
+                // a call into a library the page bundles: it sends, but how is
+                // not read, and the call itself says enough
+                e.restart(FEW);
+                finder.opaque(e, at, &mut one);
+                if !one.is_empty() {
+                    out.push((one, smallvec![at], true));
+                }
+            }
+            out
+        })
+        .flatten_iter()
+        .collect();
+    let used: FxHashSet<At> =
+        found.iter().filter(|(_, _, opaque)| !opaque).flat_map(|(_, u, _)| u.iter().copied()).collect();
+    found.retain(|(_, u, opaque)| !opaque || !used.contains(&u[0]));
+    let mut all: Vec<Found> = found.into_iter().flat_map(|(f, _, _)| f).collect();
+    all.sort_by_key(|f| f.at);
+    let strings = all.iter().flat_map(|f| literal::strings(&f.from)).collect();
+    (settle(all), strings)
+}
+
+/// One route for each method and path; none for a path whose method another
+/// tells, or for the end of a route whose base is known.
+fn settle(all: Vec<Found>) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut seen: FxHashMap<(String, bool, Option<Method>), usize> = FxHashMap::default();
+    for f in all {
+        let key = (f.shape.path.clone(), f.shape.partial, f.method);
+        match seen.get(&key) {
+            Some(&i) => {
+                merge(&mut out[i].body, &f.body);
+                merge(&mut out[i].shape.query, &f.shape.query);
+            }
+            None => {
+                seen.insert(key, out.len());
+                out.push(f);
+            }
+        }
+    }
+    let told: FxHashSet<(String, bool)> =
+        out.iter().filter(|f| f.method.is_some()).map(|f| (f.shape.path.clone(), f.shape.partial)).collect();
+    let mut ends: FxHashSet<(Option<Method>, String)> = FxHashSet::default();
+    for f in out.iter().filter(|f| !f.shape.partial) {
+        for (i, _) in f.shape.path.match_indices('/') {
+            ends.insert((f.method, f.shape.path[i..].to_owned()));
+        }
+    }
+    out.retain(|f| {
+        (f.method.is_some() || !told.contains(&(f.shape.path.clone(), f.shape.partial)))
+            && !(f.shape.partial && ends.contains(&(f.method, f.shape.path.clone())))
+    });
+    out
+}
+
+fn merge(into: &mut Vec<String>, from: &[String]) {
+    into.extend(from.iter().cloned());
+    into.sort();
+    into.dedup();
+}
+
+/// The functions a call calls.
+fn callees(e: &Eval, at: At, out: &mut Vec<(At, At, bool)>) {
+    let s = e.w.script(at);
+    let here = |id| At { file: at.file, id };
+    match s.node(at.id) {
+        Node::Call(callee, _) => {
+            if matches!(s.node(callee), Node::Super(_)) {
+                return;
+            }
+            // f.call(this, …) and f.apply(…) call f
+            let target = match s.node(callee) {
+                Node::Member(o, n) if n == e.w.k.call => o,
+                _ => callee,
+            };
+            for v in e.eval(here(target), &None) {
+                if let Val::Func(f, _) = v {
+                    out.push((f, at, false));
+                }
+            }
+        }
+        Node::New(..) => {
+            for v in e.eval(at, &None) {
+                let Val::Instance(i) = v else { continue };
+                let mut env = &i.env;
+                while let Some(f) = env {
+                    if f.this.is_none() && matches!(f.args, Args::Site { .. }) {
+                        out.push((f.func, at, true));
+                    }
+                    env = &f.up;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The functions a request may be sent from: those that use what a browser
+/// sends with, and those that call them.
+fn sending(w: &World, sites: &[(At, Id)], callers: &Callers, owner: &FxHashMap<At, Id>) -> FxHashSet<At> {
+    let mut out = FxHashSet::default();
+    let mut next: Vec<At> = Vec::new();
+    let mut add = |f: At, next: &mut Vec<At>| {
+        let mut f = f;
+        while f.id != TOP && out.insert(f) {
+            next.push(f);
+            f.id = w.func(f).parent;
+        }
+    };
+    for &(at, func) in sites {
+        let s = w.script(at);
+        let (Node::Call(c, _) | Node::New(c, _)) = s.node(at.id) else { continue };
+        let name = match s.node(c) {
+            Node::Global(n) | Node::Member(_, n) => w.str(n),
+            _ => continue,
+        };
+        if matches!(name, "fetch" | "XMLHttpRequest" | "send" | "sendBeacon") {
+            add(At { file: at.file, id: func }, &mut next);
+        }
+    }
+    while let Some(f) = next.pop() {
+        for (call, _) in callers.get(&f).into_iter().flatten() {
+            if let Some(&func) = owner.get(call) {
+                add(At { file: call.file, id: func }, &mut next);
+            }
+        }
+    }
+    out
+}
+
+/// What the scripts change about clients they made: `x.defaults.baseURL = b`,
+/// and interceptors.
+fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
+    let k = &w.k;
+    let e = Eval::new(w);
+    let mut out: FxHashMap<Identity, Override> = FxHashMap::default();
+    for (file, s) in w.scripts.iter().enumerate() {
+        let at = |id| At { file: file as u32, id };
+        for m in &s.member_writes {
+            if m.key != Some(k.base_url) {
+                continue;
+            }
+            let Node::Member(o, d) = s.node(m.object) else { continue };
+            if d != k.defaults {
+                continue;
+            }
+            e.restart(FEW);
+            for v in e.eval(at(o), &None) {
+                if let Some(id) = e.identity(&v) {
+                    out.entry(id).or_default().bases.push(at(m.write.value));
+                }
+            }
+        }
+    }
+    for &(at, _) in sites {
+        let s = w.script(at);
+        let here = |id| At { file: at.file, id };
+        let Node::Call(callee, args) = s.node(at.id) else { continue };
+        let Node::Member(r, u) = s.node(callee) else { continue };
+        if u != k.use_ {
+            continue;
+        }
+        let Node::Member(i, r) = s.node(r) else { continue };
+        let Node::Member(o, i) = s.node(i) else { continue };
+        if r != k.request || i != k.interceptors {
+            continue;
+        }
+        e.restart(FEW);
+        let Some(&f) = s.list(args).first() else { continue };
+        let mut base = None;
+        let mut lost = false;
+        for f in e.eval(here(f), &None) {
+            let Val::Func(f, _) = f else { continue };
+            let fs = w.script(f);
+            let Some(&param) = w.func(f).param_syms.first() else { continue };
+            for &i in fs.written.get(&param).into_iter().flatten() {
+                let m = &fs.member_writes[i as usize];
+                let value = At { file: f.file, id: m.write.value };
+                match m.key {
+                    Some(key) if key == k.base_url => base = Some(value),
+                    Some(key) if key == k.url => lost = true,
+                    _ => {}
+                }
+            }
+            for &r in &w.func(f).returns {
+                if let Node::Object(l) = fs.node(r) {
+                    for p in fs.entries(l) {
+                        if p.key == k.base_url && p.kind == PropKind::Value {
+                            base = Some(At { file: f.file, id: p.value });
+                        } else if p.key == k.url && p.kind == PropKind::Value {
+                            lost = true;
+                        }
+                    }
+                }
+            }
+        }
+        if base.is_none() && !lost {
+            continue;
+        }
+        for v in e.eval(here(o), &None) {
+            if let Some(id) = e.identity(&v) {
+                let o = out.entry(id).or_default();
+                o.bases.extend(base);
+                o.lost |= lost;
+            }
+        }
+    }
+    out
+}
+
+/// Members of a class's instances written from outside the class.
+fn changed(w: &World) -> FxHashSet<(At, Atom)> {
+    let e = Eval::new(w);
+    let mut out = FxHashSet::default();
+    for (file, s) in w.scripts.iter().enumerate() {
+        for m in &s.member_writes {
+            let Some(key) = m.key else { continue };
+            if !matches!(s.node(m.object), Node::Ref(_) | Node::Member(..)) {
+                continue;
+            }
+            e.restart(FEW);
+            for v in e.eval(At { file: file as u32, id: m.object }, &None) {
+                match v {
+                    Val::Instance(i) => out.insert((i.class, key)),
+                    Val::This(c, _) => out.insert((c, key)),
+                    _ => false,
+                };
+            }
+        }
+    }
+    out
+}
+
+/// Addresses an interceptor makes of every request: Angular's
+/// `next(request.clone({url: "/api" + request.url}))`.
+fn rewrites(e: &Eval, w: &World, sites: &[(At, Id)]) -> Vec<Text> {
+    let mut out = Vec::new();
+    for &(at, func) in sites {
+        let s = w.script(at);
+        let Node::Call(callee, args) = s.node(at.id) else { continue };
+        let Node::Member(o, name) = s.node(callee) else { continue };
+        if name != w.k.clone || func == TOP {
+            continue;
+        }
+        let Node::Ref(sym) = s.node(o) else { continue };
+        let [arg] = *s.list(args) else { continue };
+        let f = &s.funcs[func as usize];
+        if f.param_syms.first() != Some(&sym) {
+            continue;
+        }
+        e.restart(FEW);
+        let func = At { file: at.file, id: func };
+        let env = e.frame(func, Args::Given(vec![smallvec![Val::Request], smallvec![Val::Unknown]]), None, None);
+        for v in e.eval(At { file: at.file, id: arg }, &env) {
+            let Val::Object(o) = v else { continue };
+            if !has(&o, w.k.url) {
+                continue;
+            }
+            for t in e.texts(&e.lookup(&o, w.k.url)) {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Finder<'_> {
+    /// Whether a call has the look of a request, before anything is read.
+    fn likely(&self, at: At) -> bool {
+        let s = self.w.script(at);
+        let (Node::Call(c, _) | Node::New(c, _)) = s.node(at.id) else { return false };
+        let name = match s.node(c) {
+            Node::Member(_, n) | Node::Global(n) => self.w.str(n),
+            _ => return false,
+        };
+        Method::verb(name).is_some()
+            || matches!(name, "fetch" | "$fetch" | "request" | "ajax" | "axios" | "open" | "sendBeacon" | "EventSource" | "WebSocket")
+    }
+
+    /// Reads the request a call sends, through each way its function is
+    /// called if it takes that to know it.
+    fn expand(
+        &self,
+        e: &Eval,
+        sink: At,
+        binds: &mut Vec<Bind>,
+        ways: &mut usize,
+        out: &mut Vec<Found>,
+        used: &mut SmallVec<[At; 2]>,
+    ) {
+        // a way that takes many steps counts for as many
+        *ways += 1 + e.taken() / 1000;
+        let env = self.environment(e, binds);
+        e.opens.borrow_mut().clear();
+        let requests = self.requests(e, sink, &env);
+        if requests.is_empty() {
+            return;
+        }
+        let opens = std::mem::take(&mut *e.opens.borrow_mut());
+        let open = opens
+            .iter()
+            .find(|f| self.callers.contains_key(f) && !binds.iter().any(|b| b.func == **f))
+            .copied();
+        if let Some(f) = open
+            && binds.len() < WRAPS
+        {
+            for &(call, is_new) in &self.callers[&f] {
+                if *ways > if out.is_empty() { VAIN } else { WAYS } {
+                    return;
+                }
+                e.restart(STEPS);
+                binds.push(Bind { func: f, call, is_new });
+                self.expand(e, sink, binds, ways, out, used);
+                binds.pop();
+            }
+            return;
+        }
+        for r in requests {
+            let Some(mut shape) = shape::route(self.w, &r.url) else { continue };
+            if r.guess && shape.partial {
+                continue;
+            }
+            merge(&mut shape.query, &r.query);
+            for b in binds.iter() {
+                if !used.contains(&b.call) {
+                    used.push(b.call);
+                }
+            }
+            let at = binds.last().map_or(sink, |b| b.call);
+            for m in r.methods {
+                if shape.partial && m.is_none() {
+                    continue;
+                }
+                out.push(Found { shape: shape.clone(), method: m, at, body: r.body.clone(), from: r.url.clone() });
+            }
+        }
+    }
+
+    fn environment(&self, e: &Eval, binds: &[Bind]) -> Env {
+        let mut env: Env = None;
+        for b in binds.iter().rev() {
+            if b.is_new {
+                for v in e.eval(b.call, &env) {
+                    if let Val::Instance(i) = v {
+                        env = i.env.clone();
+                        break;
+                    }
+                }
+                continue;
+            }
+            let s = self.w.script(b.call);
+            let here = |id| At { file: b.call.file, id };
+            let Node::Call(callee, _) = s.node(b.call.id) else { continue };
+            let (target, skip) = match s.node(callee) {
+                Node::Member(o, n) if n == self.w.k.call => (o, 1),
+                _ => (callee, 0),
+            };
+            let mut fenv = None;
+            for v in e.eval(here(target), &env) {
+                if let Val::Func(f, up) = v
+                    && f == b.func
+                {
+                    fenv = up;
+                    break;
+                }
+            }
+            let mut this = None;
+            if let Node::Member(o, _) = s.node(target) {
+                this = e.eval(here(o), &env).iter().find_map(this_for);
+            }
+            let args = Args::Site { call: b.call, env: env.clone(), skip };
+            env = e.frame(b.func, args, this, fenv.or(env));
+        }
+        env
+    }
+
+    /// The base a value puts in front of what it is asked to send. `None` if
+    /// it is no client, or one whose addresses cannot be read.
+    fn base(&self, e: &Eval, v: &Val, this: bool) -> Option<Base> {
+        let k = &self.w.k;
+        let over = |id: Identity| {
+            let o = e.overrides?.get(&id)?;
+            if o.lost {
+                return Some(None);
+            }
+            match o.bases[..] {
+                [] => None,
+                [b] => Some(Some(match &e.eval(b, &None)[..] {
+                    [Val::Str(t)] => Base::Known(t.clone()),
+                    _ => Base::Unknown,
+                })),
+                _ => Some(Some(Base::Unknown)),
+            }
+        };
+        match v {
+            Val::Client(c) => {
+                if let Some(b) = over(Identity::Site(c.site)) {
+                    return b;
+                }
+                if c.base == Base::None
+                    && let Some(from) = c.from
+                    && let Some(b) = over(Identity::Extern(from))
+                {
+                    return b;
+                }
+                Some(c.base.clone())
+            }
+            Val::Unreadable | Val::Str(_) | Val::Array(_) | Val::Bool(_) | Val::Undef | Val::Null => None,
+            Val::Func(..) | Val::Class(..) => None,
+            Val::Result(at) => {
+                if let Some(b) = over(Identity::Site(*at)) {
+                    return b;
+                }
+                // collections have a `get` and a `delete` of their own
+                let s = self.w.script(*at);
+                if let Node::New(c, _) = s.node(at.id)
+                    && let Node::Global(n) = s.node(c)
+                    && matches!(
+                        self.w.str(n),
+                        "Map" | "WeakMap" | "Set" | "WeakSet" | "Headers" | "URLSearchParams" | "FormData" | "Cache"
+                    )
+                {
+                    return None;
+                }
+                Some(Base::None)
+            }
+            Val::Extern(n) => over(Identity::Extern(*n)).unwrap_or(Some(Base::None)),
+            Val::Object(o) => match over(Identity::Site(o.site)) {
+                Some(b) => b,
+                None if has(o, k.get) => None,
+                None => Some(Base::None),
+            },
+            _ => match &self.rewrites[..] {
+                [t] if this => {
+                    let known = matches!(t.last(), Some(Part::Hole));
+                    let base: Text = t[..t.len() - 1].iter().copied().collect();
+                    if known && !base.is_empty() && !base.contains(&Part::Hole) {
+                        return Some(Base::Known(base));
+                    }
+                    Some(Base::None)
+                }
+                _ => Some(Base::None),
+            },
+        }
+    }
+
+    /// The requests a call sends, read in an environment.
+    fn requests(&self, e: &Eval, at: At, env: &Env) -> Vec<Request> {
+        let w = self.w;
+        let k = &w.k;
+        let s = w.script(at);
+        let here = |id| At { file: at.file, id };
+        let (callee, args, is_new) = match s.node(at.id) {
+            Node::Call(c, a) => (c, a, false),
+            Node::New(c, a) => (c, a, true),
+            _ => return Vec::new(),
+        };
+        let list = s.list(args);
+        let arg = |i: usize| list.get(i).map(|&a| e.eval(here(a), env));
+        let node = s.node(callee);
+        let mut out = Vec::new();
+
+        if is_new {
+            if let Node::Global(n) = node
+                && matches!(w.str(n), "EventSource" | "WebSocket")
+                && let Some(u) = arg(0)
+            {
+                for url in e.texts(&u) {
+                    out.push(Request::new(url, smallvec![Some(Method::Get)]));
+                }
+            }
+            return out;
+        }
+
+        if let Node::Member(o, name) = node {
+            let text = w.str(name);
+            // xhr.open("GET", url)
+            if name == k.open && list.len() >= 2 {
+                let m = arg(0).unwrap_or_default();
+                if !m.iter().any(|v| self.method_of(v).is_some() || matches!(v, Val::Open(_) | Val::Unknown)) {
+                    return out;
+                }
+                // window.open(url, name)
+                if matches!(m[..], [Val::Unknown]) && list.len() < 3 {
+                    return out;
+                }
+                for url in e.texts(&arg(1).unwrap_or_default()) {
+                    let methods = m.iter().map(|v| self.method_of(v)).collect();
+                    out.push(Request::new(url, methods));
+                }
+                return out;
+            }
+            if text == "sendBeacon" {
+                for url in e.texts(&arg(0).unwrap_or_default()) {
+                    out.push(Request::new(url, smallvec![Some(Method::Post)]));
+                }
+                return out;
+            }
+            let verb = Method::verb(text);
+            if verb.is_some() || name == k.request || text == "ajax" {
+                let this = matches!(s.node(o), Node::Member(t, _) if matches!(s.node(t), Node::This(_)));
+                let objects = e.eval(here(o), env);
+                let clients = objects.iter().filter(|v| !matches!(v, Val::Unknown)).count();
+                for v in &objects {
+                    // one of two clients, and no telling which
+                    if objects.len() > 1 && clients > 1 && matches!(v, Val::Client(_)) {
+                        continue;
+                    }
+                    // a method of the scripts' own is read where it sends
+                    if !matches!(v, Val::Client(_))
+                        && e.member(v, name).iter().any(|m| matches!(m, Val::Func(..)))
+                    {
+                        continue;
+                    }
+                    if matches!(v, Val::Extern(n) if w.str(*n) == "Object" || w.str(*n) == "Reflect") {
+                        continue;
+                    }
+                    let Some(base) = self.base(e, v, this) else { continue };
+                    let client = matches!(v, Val::Client(_)) || base != Base::None;
+                    self.sent(e, &mut out, verb, &base, client, list, at, env, name == k.request);
+                }
+                return out;
+            }
+        }
+
+        let callees = e.eval(here(callee), env);
+        for f in &callees {
+            match f {
+                Val::Extern(n) => {
+                    let n = w.str(*n);
+                    if n == "fetch" || n.ends_with(".fetch") || n == "$fetch" {
+                        self.fetched(e, &mut out, list, at, env);
+                        continue;
+                    }
+                    if n == "axios" || n.starts_with("axios#") {
+                        let base = self.base(e, f, false).unwrap_or(Base::Unknown);
+                        self.sent(e, &mut out, None, &base, true, list, at, env, true);
+                        continue;
+                    }
+                    self.described(e, &mut out, callee, list, at, env);
+                }
+                Val::Client(_) => {
+                    if let Some(base) = self.base(e, f, false) {
+                        self.sent(e, &mut out, None, &base, true, list, at, env, true);
+                    }
+                }
+                Val::Open(_) if self.is_fetch_param(at.file, node) => {
+                    self.fetched(e, &mut out, list, at, env);
+                }
+                Val::Func(..) | Val::Class(..) | Val::Unreadable | Val::Str(_) => {}
+                _ => self.described(e, &mut out, callee, list, at, env),
+            }
+        }
+        out
+    }
+
+    /// `fetch` taken from what a function is given.
+    fn is_fetch_param(&self, file: u32, n: Node) -> bool {
+        let s = &self.w.scripts[file as usize];
+        match n {
+            Node::Ref(sym) => matches!(s.symbols[sym as usize].writes[..], [w]
+                if matches!(s.node(w.value), Node::Member(_, m) if m == self.w.k.fetch)),
+            Node::Member(_, m) => m == self.w.k.fetch,
+            _ => false,
+        }
+    }
+
+    fn method_of(&self, v: &Val) -> Option<Method> {
+        match v {
+            Val::Str(t) => match t[..] {
+                [Part::Lit(a)] => Method::parse(self.w.str(a)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The methods an options object names; `default` where it names none.
+    fn methods(&self, e: &Eval, options: Option<&Vals>, default: Option<Method>) -> SmallVec<[Option<Method>; 1]> {
+        let k = &self.w.k;
+        let mut out: SmallVec<[Option<Method>; 1]> = SmallVec::new();
+        let mut add = |m| {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        };
+        let Some(options) = options else { return smallvec![default] };
+        for o in options {
+            match o {
+                Val::Object(o) => {
+                    let mut v = e.lookup(o, k.method);
+                    if matches!(v[..], [Val::Undef]) {
+                        let t = e.lookup(o, k.kind);
+                        if t.iter().any(|v| self.method_of(v).is_some()) {
+                            v = t;
+                        }
+                    }
+                    for v in v {
+                        match v {
+                            Val::Undef | Val::Null => add(default),
+                            v => add(self.method_of(&v)),
+                        }
+                    }
+                }
+                Val::Undef | Val::Null => add(default),
+                _ => add(None),
+            }
+        }
+        if out.len() > 1 {
+            // one that is known says more than one that is not
+            out.retain(|m| m.is_some());
+        }
+        out
+    }
+
+    /// `fetch(url, options)`.
+    fn fetched(&self, e: &Eval, out: &mut Vec<Request>, list: &[Id], at: At, env: &Env) {
+        let here = |id| At { file: at.file, id };
+        let Some(&url) = list.first() else { return };
+        let options = list.get(1).map(|&a| e.eval(here(a), env));
+        let methods = self.methods(e, options.as_ref(), Some(Method::Get));
+        let body = options.as_ref().map(|o| self.body(e, o)).unwrap_or_default();
+        for u in e.eval(here(url), env) {
+            let urls = match &u {
+                Val::Object(o) => e.texts(&e.lookup(o, self.w.k.url)),
+                Val::Result(r) => match self.w.node(*r) {
+                    // fetch(new Request(url, options))
+                    Node::New(_, l) => match self.w.script(*r).list(l).first() {
+                        Some(&a) => e.texts(&e.eval(At { file: r.file, id: a }, env)),
+                        None => continue,
+                    },
+                    _ => e.texts(&[u.clone()]),
+                },
+                _ => e.texts(&[u.clone()]),
+            };
+            for url in urls {
+                // a path relative to the page is not one of its API's
+                if matches!(url.first(), Some(Part::Lit(a)) if !self.w.str(*a).starts_with('/') && !self.w.str(*a).contains("://"))
+                {
+                    continue;
+                }
+                out.push(Request { body: body.clone(), ..Request::new(url, methods.clone()) });
+            }
+        }
+    }
+
+    /// `client.get(url, options)`, `client(url, options)`, `client(options)`.
+    #[allow(clippy::too_many_arguments, reason = "each is a part of the call")]
+    fn sent(
+        &self,
+        e: &Eval,
+        out: &mut Vec<Request>,
+        verb: Option<Method>,
+        base: &Base,
+        client: bool,
+        list: &[Id],
+        at: At,
+        env: &Env,
+        callable: bool,
+    ) {
+        let k = &self.w.k;
+        let here = |id| At { file: at.file, id };
+        let arg = |i: usize| list.get(i).map(|&a| e.eval(here(a), env));
+        let Some(mut first) = arg(0) else {
+            // wretch(url).get()
+            if let (Some(m), Base::Known(b)) = (verb, base) {
+                out.push(Request::new(b.clone(), smallvec![Some(m)]));
+            }
+            return;
+        };
+        let mut next = 1;
+        let mut told = None;
+        if verb.is_none()
+            && callable
+            && list.len() > 1
+            && let Some(m) = first.iter().find_map(|v| self.method_of(v))
+        {
+            // request("PATCH", url)
+            told = Some(m);
+            first = arg(1).unwrap_or_default();
+            next = 2;
+        }
+        // a handler after a path: a router, not a client
+        if matches!(arg(next).as_deref(), Some([Val::Func(..)])) && !client {
+            return;
+        }
+        for v in &first {
+            if let Val::Object(o) = v {
+                // described whole: {url, method, baseURL}
+                let v = smallvec![Val::Object(o.clone())];
+                let methods = match verb {
+                    Some(m) => smallvec![Some(m)],
+                    None => self.methods(e, Some(&v), Some(Method::Get)),
+                };
+                let urls = e.lookup(o, k.url);
+                if matches!(urls[..], [Val::Undef] | [Val::Unknown]) {
+                    continue;
+                }
+                let base = self.option_base(e, Some(&v)).unwrap_or_else(|| base.clone());
+                let body = self.body(e, &v);
+                for t in e.texts(&urls) {
+                    if let Some(url) = shape::join(self.w, &base, &t) {
+                        out.push(Request {
+                            url,
+                            methods: methods.clone(),
+                            body: body.clone(),
+                            query: self.query(e, &v),
+                            guess: !client,
+                        });
+                    }
+                }
+                continue;
+            }
+            let texts = match v {
+                Val::Str(_) | Val::Extern(_) => e.texts(std::slice::from_ref(v)),
+                Val::Open(_) | Val::Unknown | Val::Result(_) => e.texts(&[Val::Unknown]),
+                _ => continue,
+            };
+            let at_options = if verb.is_some_and(Method::has_body) && told.is_none() { next + 1 } else { next };
+            let options = arg(at_options);
+            let methods = match verb.or(told) {
+                Some(m) => smallvec![Some(m)],
+                None => self.methods(e, options.as_ref(), Some(Method::Get)),
+            };
+            let base = self.option_base(e, options.as_ref()).unwrap_or_else(|| base.clone());
+            let mut body = Vec::new();
+            if at_options > next {
+                body = arg(next).map(|b| self.fields(e, &b)).unwrap_or_default();
+            }
+            if let Some(o) = &options {
+                merge(&mut body, &self.body(e, o));
+            }
+            // clients that take everything in their options: ky, ofetch
+            if at_options > next
+                && let Some(o) = arg(next)
+            {
+                let named = self.body(e, &o);
+                if !named.is_empty() {
+                    body = named;
+                }
+            }
+            for t in texts {
+                if base == Base::None {
+                    let rooted = match t.first() {
+                        Some(Part::Lit(a)) => {
+                            let s = self.w.str(*a);
+                            s.starts_with('/') || s.contains("://") || client && s.contains('/')
+                        }
+                        Some(Part::Origin | Part::Protocol) => true,
+                        _ => client,
+                    };
+                    if !rooted {
+                        // still open: a call of this function may tell
+                        if !matches!(v, Val::Open(_)) && !t.contains(&Part::Unknown) {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(url) = shape::join(self.w, &base, &t) {
+                    out.push(Request {
+                        url,
+                        methods: methods.clone(),
+                        body: body.clone(),
+                        query: options.as_ref().map(|o| self.query(e, o)).unwrap_or_default(),
+                        guess: !client,
+                    });
+                }
+            }
+        }
+    }
+
+    /// A call told to be a request by what it is given: an address and a
+    /// method.
+    fn described(&self, e: &Eval, out: &mut Vec<Request>, callee: Id, list: &[Id], at: At, env: &Env) {
+        let w = self.w;
+        let k = &w.k;
+        let s = w.script(at);
+        let here = |id| At { file: at.file, id };
+        let Some(&first) = list.first() else { return };
+        let name = match s.node(callee) {
+            Node::Member(_, n) | Node::Global(n) => w.str(n),
+            Node::Ref(sym) => s.symbols[sym as usize].name.map_or("", |n| w.str(n)),
+            _ => "",
+        };
+        // only what is written as an address or as a description is read
+        for v in e.eval(here(first), env) {
+            match v {
+                Val::Object(o) => {
+                    let verb = |key| e.lookup(&o, key).iter().find_map(|v| self.method_of(v));
+                    let method = verb(k.method).or_else(|| verb(k.kind));
+                    let url = [k.url, k.path].into_iter().find(|&u| has(&o, u) && (u == k.url || method.is_some()));
+                    let Some(url) = url else { continue };
+                    let lower = name.to_ascii_lowercase();
+                    let named = ["request", "ajax", "axios", "fetch", "http", "upload", "download", "socket"]
+                        .iter()
+                        .any(|n| lower.contains(n))
+                        && !lower.contains("setup");
+                    let short = name.len() <= 1 || matches!(name, "default" | "ZP");
+                    if method.is_none() && !(named || short && url == k.url) {
+                        continue;
+                    }
+                    let v: Vals = smallvec![Val::Object(o.clone())];
+                    let base = self.option_base(e, Some(&v)).unwrap_or(Base::None);
+                    for t in e.texts(&e.lookup(&o, url)) {
+                        if let Some(url) = shape::join(w, &base, &t) {
+                            out.push(Request {
+                                url,
+                                methods: smallvec![method],
+                                body: self.body(e, &v),
+                                query: self.query(e, &v),
+                                guess: true,
+                            });
+                        }
+                    }
+                }
+                Val::Str(_) | Val::Open(_) if list.len() > 1 => {
+                    let options = e.eval(here(list[1]), env);
+                    let tells = options.iter().any(|v| match v {
+                        Val::Object(o) => has(o, k.method),
+                        _ => false,
+                    });
+                    if !tells {
+                        continue;
+                    }
+                    let methods = self.methods(e, Some(&options), None);
+                    let base = self.option_base(e, Some(&options)).unwrap_or(Base::None);
+                    for t in e.texts(&[v.clone()]) {
+                        if let Some(url) = shape::join(w, &base, &t) {
+                            out.push(Request {
+                                url,
+                                methods: methods.clone(),
+                                body: self.body(e, &options),
+                                query: self.query(e, &options),
+                                guess: true,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A call that names a request, of a function of the scripts that sends
+    /// one in a way that is not read.
+    fn opaque(&self, e: &Eval, at: At, out: &mut Vec<Found>) {
+        let w = self.w;
+        let s = w.script(at);
+        let here = |id| At { file: at.file, id };
+        let Node::Call(callee, args) = s.node(at.id) else { return };
+        let Node::Member(o, name) = s.node(callee) else { return };
+        let Some(verb) = Method::verb(w.str(name)) else { return };
+        for v in e.eval(here(o), &None) {
+            if matches!(v, Val::Client(_)) {
+                continue;
+            }
+            let sends = e
+                .member(&v, name)
+                .iter()
+                .any(|m| matches!(m, Val::Func(f, _) if self.sending.contains(f)));
+            if !sends {
+                continue;
+            }
+            let base = match e.identity(&v).and_then(|id| e.overrides?.get(&id)) {
+                Some(o) if o.lost => continue,
+                Some(o) if !o.bases.is_empty() => match &e.eval(o.bases[0], &None)[..] {
+                    [Val::Str(t)] if o.bases.len() == 1 => Base::Known(t.clone()),
+                    _ => Base::Unknown,
+                },
+                _ => Base::None,
+            };
+            let mut requests = Vec::new();
+            self.sent(e, &mut requests, Some(verb), &base, false, s.list(args), at, &None, false);
+            for r in requests {
+                let Some(mut shape) = shape::route(w, &r.url) else { continue };
+                if shape.partial {
+                    continue;
+                }
+                merge(&mut shape.query, &r.query);
+                out.push(Found { shape, method: Some(verb), at, body: r.body, from: r.url });
+            }
+        }
+    }
+
+    /// The base a request's own options give.
+    fn option_base(&self, e: &Eval, options: Option<&Vals>) -> Option<Base> {
+        let k = &self.w.k;
+        for o in options? {
+            let Val::Object(o) = o else { continue };
+            for name in [k.base_url, k.base_url2, k.prefix_url] {
+                if !has(o, name) {
+                    continue;
+                }
+                match &e.lookup(o, name)[..] {
+                    [Val::Undef] => {}
+                    [Val::Str(t)] => return Some(Base::Known(t.clone())),
+                    _ => return Some(Base::Unknown),
+                }
+            }
+        }
+        None
+    }
+
+    /// The names of a body: an object's members, however it is written out.
+    fn body(&self, e: &Eval, options: &[Val]) -> Vec<String> {
+        let k = &self.w.k;
+        let mut out = Vec::new();
+        for o in options {
+            let Val::Object(o) = o else { continue };
+            for key in [k.body, k.data, k.json] {
+                if has(o, key) {
+                    merge(&mut out, &self.fields(e, &e.lookup(o, key)));
+                }
+            }
+        }
+        out
+    }
+
+    fn query(&self, e: &Eval, options: &[Val]) -> Vec<String> {
+        let k = &self.w.k;
+        let mut out = Vec::new();
+        for o in options {
+            let Val::Object(o) = o else { continue };
+            for key in [k.params, k.query, k.search] {
+                if has(o, key) {
+                    merge(&mut out, &self.fields(e, &e.lookup(o, key)));
+                }
+            }
+        }
+        out
+    }
+
+    /// The names an object gives.
+    fn fields(&self, e: &Eval, v: &[Val]) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in v {
+            match v {
+                Val::Object(o) => {
+                    for entry in &o.entries {
+                        match entry {
+                            Entry::Member(k, ..) | Entry::Known(k, _) | Entry::Getter(k, ..) => {
+                                let n = self.w.str(*k);
+                                if shape::name(n) {
+                                    out.push(n.to_owned());
+                                }
+                            }
+                            Entry::Spread(v) => out.extend(self.fields(e, v)),
+                            Entry::Anything => {}
+                        }
+                    }
+                }
+                // JSON.stringify(object), new URLSearchParams(object)
+                Val::Result(at) => {
+                    let s = self.w.script(*at);
+                    let (Node::Call(c, l) | Node::New(c, l)) = s.node(at.id) else { continue };
+                    let writes = match s.node(c) {
+                        Node::Member(_, n) => n == self.w.k.stringify,
+                        Node::Global(n) => self.w.str(n) == "URLSearchParams",
+                        _ => false,
+                    };
+                    if writes && let Some(&a) = s.list(l).first() {
+                        out.extend(self.fields(e, &e.eval(At { file: at.file, id: a }, &None)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+impl Request {
+    fn new(url: Text, methods: SmallVec<[Option<Method>; 1]>) -> Self {
+        Self { url, methods, body: Vec::new(), query: Vec::new(), guess: false }
+    }
+}
