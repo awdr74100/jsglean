@@ -31,3 +31,9 @@ url = "2.5.9"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# For profilers: the release build with its symbols.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

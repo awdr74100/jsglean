@@ -175,14 +175,20 @@ pub struct Eval<'w> {
     pub overrides: Option<&'w FxHashMap<Identity, Override>>,
     /// Members of a class's instances written from outside it.
     pub changed: Option<&'w FxHashSet<(At, Atom)>>,
+    /// The classes that extend each class.
+    pub below: Option<&'w FxHashMap<At, Vec<At>>>,
     memo: RefCell<FxHashMap<At, (Vals, Opens)>>,
     /// The same for one request, by environment too. Each entry holds its
     /// environment, so an address stands for one frame only.
-    local: RefCell<FxHashMap<(At, *const Frame), (Vals, Opens, Env)>>,
+    local: RefCell<FxHashMap<(At, *const Frame, u32), (Vals, Opens, Env)>>,
     /// How often evaluation was cut short: what was then found is not kept.
     cuts: Cell<u32>,
-    busy: RefCell<FxHashSet<(At, *const Frame)>>,
+    busy: RefCell<FxHashSet<(At, *const Frame, u32)>>,
+    /// Names being worked out write by write, and what they hold so far.
     folding: RefCell<Vec<(At, Vals)>>,
+    /// Which of those states this is; 0 with none.
+    fold: Cell<u32>,
+    folds: Cell<u32>,
     /// Functions whose parameters were read with no call to give them.
     pub opens: RefCell<Opens>,
     depth: Cell<u32>,
@@ -222,11 +228,14 @@ impl<'w> Eval<'w> {
             w,
             overrides: None,
             changed: None,
+            below: None,
             memo: RefCell::default(),
             local: RefCell::default(),
             cuts: Cell::new(0),
             busy: RefCell::default(),
             folding: RefCell::default(),
+            fold: Cell::new(0),
+            folds: Cell::new(0),
             opens: RefCell::default(),
             depth: Cell::new(0),
             steps: Cell::new(0),
@@ -266,14 +275,10 @@ impl<'w> Eval<'w> {
             self.cuts.set(self.cuts.get() + 1);
             return one(Val::Unknown);
         }
-        if !self.folding.borrow().is_empty() {
-            self.depth.set(self.depth.get() + 1);
-            let v = self.work(at, env);
-            self.depth.set(self.depth.get() - 1);
-            return v;
-        }
-        let key = (at, env.as_ref().map_or(std::ptr::null(), Rc::as_ptr));
-        let kept = if env.is_none() {
+        let fold = self.fold.get();
+        let key = (at, env.as_ref().map_or(std::ptr::null(), Rc::as_ptr), fold);
+        let free = env.is_none() && fold == 0;
+        let kept = if free {
             self.memo.borrow().get(&at).cloned()
         } else {
             self.local.borrow().get(&key).map(|(v, o, _)| (v.clone(), o.clone()))
@@ -296,7 +301,7 @@ impl<'w> Eval<'w> {
             self.open(f);
         }
         if self.cuts.get() == cuts {
-            if env.is_none() {
+            if free {
                 self.memo.borrow_mut().insert(at, (v.clone(), opens));
             } else {
                 self.local.borrow_mut().insert(key, (v.clone(), opens, env.clone()));
@@ -628,7 +633,10 @@ impl<'w> Eval<'w> {
                 let mut v = self.eval(at(writes[0]), env);
                 for w in &writes[1..] {
                     self.folding.borrow_mut().push((id, v.clone()));
+                    self.folds.set(self.folds.get() + 1);
+                    let fold = self.fold.replace(self.folds.get());
                     let next = self.eval(at(w), env);
+                    self.fold.set(fold);
                     self.folding.borrow_mut().pop();
                     if w.maybe {
                         next.into_iter().for_each(|n| add(&mut v, n));
@@ -791,7 +799,7 @@ impl<'w> Eval<'w> {
             }
             Val::File(f) => self.exported(*f, key, 0),
             Val::Instance(i) => self.field(i.class, key, &i.env, 0).unwrap_or_else(|| one(Val::Unknown)),
-            Val::This(c, env) => self.field(*c, key, env, 0).unwrap_or_else(|| one(Val::Unknown)),
+            Val::This(c, env) => self.field(*c, key, env, 0).unwrap_or_else(|| self.abstracted(*c, key, env)),
             Val::Class(c, env) => self.static_member(*c, key, env, 0),
             Val::Extern(name) => self.global_member(*name, key),
             Val::Request => {
@@ -1006,6 +1014,18 @@ impl<'w> Eval<'w> {
             return self.field(parent, key, &env, deep + 1);
         }
         found
+    }
+
+    /// A member a class leaves to those that extend it.
+    fn abstracted(&self, class: At, key: Atom, env: &Env) -> Vals {
+        let mut out = Vals::new();
+        for &c in self.below.and_then(|b| b.get(&class)).into_iter().flatten().take(MANY) {
+            self.member(&Val::This(c, env.clone()), key).into_iter().for_each(|v| add(&mut out, v));
+        }
+        if out.is_empty() {
+            out.push(Val::Unknown);
+        }
+        out
     }
 
     /// The class one extends.
@@ -1430,6 +1450,36 @@ impl<'w> Eval<'w> {
                 }
                 if name == k.to_string || name == k.trim {
                     return Some(one(v.clone()));
+                }
+                let whole = |t: &Text| match t[..] {
+                    [] => Some(""),
+                    [Part::Lit(a)] => Some(self.w.str(a)),
+                    _ => None,
+                };
+                let method = self.w.str(name);
+                if matches!(method, "startsWith" | "endsWith" | "includes") {
+                    let of = match arg(0).as_deref() {
+                        Some([Val::Str(p)]) => whole(p).map(str::to_owned),
+                        _ => None,
+                    };
+                    return Some(one(match (whole(t), of) {
+                        (Some(t), Some(p)) => Val::Bool(match method {
+                            "startsWith" => t.starts_with(&p),
+                            "endsWith" => t.ends_with(&p),
+                            _ => t.contains(&p),
+                        }),
+                        _ => Val::Unknown,
+                    }));
+                }
+                if matches!(method, "substring" | "slice" | "substr")
+                    && let [from] = *list
+                    && let Node::Num(n) = self.w.node(here(from))
+                    && let (Ok(n), Some(Part::Lit(a))) = (self.w.str(n).parse::<usize>(), t.first())
+                    && let Some(rest) = self.w.str(*a).get(n..)
+                {
+                    let mut t = t.clone();
+                    t[0] = Part::Lit(self.w.names.get_or_intern(rest));
+                    return Some(one(Val::Str(t)));
                 }
                 if name == k.replace || name == k.replace_all {
                     return Some(self.replaced(t, list.first().map(|&a| here(a)), arg(1), env));

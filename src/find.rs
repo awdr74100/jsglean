@@ -138,10 +138,12 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         .collect();
     let overrides = overrides(w, &sites);
     let changed = changed(w);
+    let below = below(w);
     let eval = || {
         let mut e = Eval::new(w);
         e.overrides = Some(&overrides);
         e.changed = Some(&changed);
+        e.below = Some(&below);
         e
     };
 
@@ -404,7 +406,21 @@ fn sending(w: &World, sites: &[(At, Id)], callers: &Callers, owner: &FxHashMap<A
     for &(at, func) in sites {
         let s = w.script(at);
         let (Node::Call(c, _) | Node::New(c, _)) = s.node(at.id) else { continue };
-        let name = match s.node(c) {
+        let mut c = s.node(c);
+        // const {fetch: f = window.fetch} = options
+        if let Node::Ref(sym) = c
+            && let [w] = s.symbols[sym as usize].writes[..]
+        {
+            c = match s.node(w.value) {
+                Node::Default(v, _) => s.node(v),
+                n => n,
+            };
+        }
+        // (options.fetch || fetch)(…)
+        while let Node::Or(_, b) | Node::Nullish(_, b) | Node::And(_, b) | Node::Cond(_, _, b) = c {
+            c = s.node(b);
+        }
+        let name = match c {
             Node::Global(n) | Node::Member(_, n) => w.str(n),
             _ => continue,
         };
@@ -520,6 +536,22 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
     out
 }
 
+/// The classes that extend each class.
+fn below(w: &World) -> FxHashMap<At, Vec<At>> {
+    let e = Eval::new(w);
+    let mut out: FxHashMap<At, Vec<At>> = FxHashMap::default();
+    for (file, s) in w.scripts.iter().enumerate() {
+        for id in 0..s.classes.len() as Id {
+            e.restart(FEW);
+            let class = At { file: file as u32, id };
+            if let Some((parent, _)) = e.parent(class, &None) {
+                out.entry(parent).or_default().push(class);
+            }
+        }
+    }
+    out
+}
+
 /// Values used the way only an HTTP client is.
 fn evidence(w: &World) -> FxHashSet<Identity> {
     let e = Eval::new(w);
@@ -604,8 +636,20 @@ impl Finder<'_> {
     fn likely(&self, at: At) -> bool {
         let s = self.w.script(at);
         let (Node::Call(c, _) | Node::New(c, _)) = s.node(at.id) else { return false };
-        let name = match s.node(c) {
+        let mut c = s.node(c);
+        // (options.fetch || fetch)(…)
+        while let Node::Or(_, b) | Node::Nullish(_, b) | Node::And(_, b) | Node::Cond(_, _, b) = c {
+            c = s.node(b);
+        }
+        let name = match c {
             Node::Member(_, n) | Node::Global(n) => self.w.str(n),
+            Node::Ref(sym) => match s.symbols[sym as usize].writes[..] {
+                [w] => match s.node(w.value) {
+                    Node::Member(_, n) => self.w.str(n),
+                    _ => return false,
+                },
+                _ => return false,
+            },
             _ => return false,
         };
         Method::verb(name).is_some()
@@ -1244,7 +1288,7 @@ impl Finder<'_> {
                 } else if known {
                     let base = self.base(e, &f, false).unwrap_or(Base::Unknown);
                     self.sent(e, &mut requests, None, &base, true, list, at, env, true);
-                } else if sends || matches!(f, Val::Object(_)) {
+                } else if sends || matches!(f, Val::Object(_) | Val::Open(_)) {
                     self.described(e, &mut requests, callee, list, at, env);
                 }
             }
