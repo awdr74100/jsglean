@@ -46,6 +46,8 @@ pub enum Node {
     Bool(bool),
     Num(Atom),
     Str(Atom),
+    /// A regular expression's pattern.
+    Regex(Atom),
     /// A template or a sum: its parts, in order.
     Concat(List),
     Or(Id, Id),

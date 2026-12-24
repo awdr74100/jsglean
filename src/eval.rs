@@ -337,7 +337,7 @@ impl<'w> Eval<'w> {
         let here = |id| At { file: at.file, id };
         let s = self.w.script(at);
         match self.w.node(at) {
-            Node::Opaque | Node::Str(_) | Node::Num(_) => one(Val::Unknown),
+            Node::Regex(_) | Node::Opaque | Node::Str(_) | Node::Num(_) => one(Val::Unknown),
             Node::Undef => one(Val::Undef),
             Node::Null => one(Val::Null),
             Node::Bool(b) => one(Val::Bool(b)),
@@ -1212,6 +1212,37 @@ impl<'w> Eval<'w> {
         (i < list.len() || !matches!(v[..], [Val::Undef | Val::Unknown])).then_some(v)
     }
 
+    /// Follows a parameter through the calls being read to what was written
+    /// for it, and what that is read in.
+    pub fn passed(&self, at: At, env: &Env) -> Option<(At, Env)> {
+        let (mut at, mut env) = (at, env.clone());
+        for _ in 0..8 {
+            let s = self.w.script(at);
+            let here = |id| At { file: at.file, id };
+            match s.node(at.id) {
+                Node::Ref(sym) => match s.symbols[sym as usize].writes[..] {
+                    [w] => at = here(w.value),
+                    _ => return None,
+                },
+                Node::Param(f, i) => {
+                    let mut fr = env.clone();
+                    while let Some(f2) = &fr
+                        && f2.func != here(f)
+                    {
+                        fr = f2.up.clone();
+                    }
+                    let Args::Site { call, env: of, skip } = &fr.as_ref()?.args else { return None };
+                    let (Node::Call(_, l) | Node::New(_, l)) = self.w.node(*call) else { return None };
+                    let arg = *self.w.script(*call).list(l).get(i as usize + skip)?;
+                    at = At { file: call.file, id: arg };
+                    env = of.clone();
+                }
+                _ => return Some((at, env)),
+            }
+        }
+        None
+    }
+
     /// Follows names, imports and exports to where a value was written.
     pub fn trace(&self, at: At) -> At {
         let mut at = at;
@@ -1698,6 +1729,20 @@ impl<'w> Eval<'w> {
     /// in one known piece; another leaves the text, or makes it unknown.
     fn replaced(&self, t: &Text, pattern: Option<At>, with: Option<Vals>, env: &Env) -> Vals {
         let Some(pattern) = pattern else { return one(Val::Unknown) };
+        if let Node::Regex(r) = self.w.node(self.trace(pattern)) {
+            let with = with.as_deref().and_then(|w| match w {
+                [Val::Str(t)] => match t[..] {
+                    [] => Some(""),
+                    [Part::Lit(a)] => Some(self.w.str(a)),
+                    _ => None,
+                },
+                _ => None,
+            });
+            // of regular expressions, those that tidy slashes are read; the
+            // text stands for the others
+            let t = slashes(self.w, t, self.w.str(r), with.unwrap_or("?"));
+            return one(Val::Str(t));
+        }
         let from = match &self.eval(pattern, env)[..] {
             [Val::Str(p)] => match p[..] {
                 [Part::Lit(a)] => a,
@@ -1945,6 +1990,88 @@ impl<'w> Eval<'w> {
             _ => return None,
         })
     }
+}
+
+/// What a replacement by a regular expression does to the slashes of an
+/// address: `/\/+/g` to one, `/\/+$/` to none at the end.
+fn slashes(w: &World, t: &Text, pattern: &str, with: &str) -> Text {
+    let pattern = pattern.replace("[\\/]", "/").replace("[/]", "/").replace("\\/", "/");
+    let lit = |s: &str| Part::Lit(w.names.get_or_intern(s));
+    let end = |t: &mut Text, all: bool| {
+        while let Some(Part::Lit(a)) = t.last() {
+            let s = w.str(*a);
+            let kept = if all { s.trim_end_matches('/') } else { s.strip_suffix('/').unwrap_or(s) };
+            let cut = kept.len() < s.len();
+            t.pop();
+            if !kept.is_empty() {
+                t.push(lit(kept));
+                break;
+            }
+            if cut && !all {
+                break;
+            }
+        }
+    };
+    let start = |t: &mut Text, all: bool| {
+        while let Some(Part::Lit(a)) = t.first() {
+            let s = w.str(*a);
+            let kept = if all { s.trim_start_matches('/') } else { s.strip_prefix('/').unwrap_or(s) };
+            let cut = kept.len() < s.len();
+            t.remove(0);
+            if !kept.is_empty() {
+                t.insert(0, lit(kept));
+                break;
+            }
+            if cut && !all {
+                break;
+            }
+        }
+    };
+    let mut out = t.clone();
+    match (pattern.as_str(), with) {
+        ("/+$" | "/*$", "" | "/") => end(&mut out, true),
+        ("/$" | "/?$", "" | "/") => end(&mut out, false),
+        ("^/+" | "^/*", "" | "/") => start(&mut out, true),
+        ("^/" | "^/?", "" | "/") => start(&mut out, false),
+        ("^/+|/+$" | "(^/+|/+$)" | "^/|/$", "") => {
+            start(&mut out, pattern.contains('+'));
+            end(&mut out, pattern.contains('+'));
+            return out;
+        }
+        ("/+" | "//+" | "/{2,}" | "//" | "(/)+" | "(?<!:)/+" | "(?<!:)//+" | "(?<!:)/{2,}", "/")
+        | ("([^:]/)/+" | "([^:])/+" | "([^:])//+" | "([^:])/{2,}" | "([^:]/)//+", "$1" | "$1/") => {
+            let spared = pattern.contains(':');
+            let mut last = ' ';
+            let mut protocol = false;
+            for p in &mut out {
+                let Part::Lit(a) = p else {
+                    (last, protocol) = (' ', false);
+                    continue;
+                };
+                let mut kept = String::new();
+                for c in w.str(*a).chars() {
+                    if c == '/' && last == '/' && !(spared && protocol) {
+                        continue;
+                    }
+                    protocol = c == '/' && last == ':';
+                    last = c;
+                    kept.push(c);
+                }
+                *p = lit(&kept);
+            }
+            return out;
+        }
+        _ => return out,
+    }
+    if with == "/" {
+        // `/\/?$/` to "/": exactly one there
+        let there = if pattern.starts_with('^') { 0 } else { out.len() };
+        // `/\/+$/` puts one only where there was one
+        if pattern.contains(['?', '*']) || out != *t {
+            out.insert(there, lit("/"));
+        }
+    }
+    out
 }
 
 /// Puts one environment inside another, unless it is already.

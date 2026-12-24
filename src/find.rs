@@ -124,6 +124,8 @@ type Callers = FxHashMap<At, Vec<(At, bool)>>;
 struct Finder<'w> {
     w: &'w World,
     callers: Callers,
+    /// Parameters given a client's method to call: `safe(client.post, url)`.
+    verbs: FxHashSet<(At, Id)>,
     /// Functions a request is sent from, however far down.
     sending: FxHashSet<At>,
     rewrites: Vec<Text>,
@@ -206,9 +208,11 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         return (Vec::new(), FxHashSet::default());
     }
     let owner: FxHashMap<At, Id> = sites.iter().copied().collect();
+    let verbs = verbs(w, &callers);
     let finder = Finder {
         w,
-        sending: sending(w, &sites, &callers, &owner),
+        sending: sending(w, &sites, &callers, &owner, &verbs),
+        verbs,
         callers,
         rewrites: rewrites(&eval(), w, &sites),
         evidence: evidence(w),
@@ -463,36 +467,62 @@ fn callees(e: &Eval, at: At, out: &mut Vec<(At, At, bool)>) {
 }
 
 /// The functions a call calls that its own function was handed, told by who
-/// calls that one.
+/// calls that one, and who calls those.
 fn handed(e: &Eval, callers: &Callers, at: At, out: &mut Vec<(At, At, bool)>) {
-    let s = e.w.script(at);
-    let Node::Call(callee, _) = s.node(at.id) else { return };
+    /// Ways to come to one call that are looked at.
+    const LOOKS: usize = 48;
+    let Node::Call(callee, _) = e.w.node(at) else { return };
     let callee = At { file: at.file, id: callee };
-    e.restart(FEW);
-    let v = e.eval(callee, &None);
-    if !v.iter().any(|v| matches!(v, Val::Open(_))) {
-        return;
-    }
-    for v in v {
-        let Val::Open(f) = v else { continue };
-        let Some(calls) = callers.get(&f) else { continue };
-        for &(call, is_new) in calls.iter().take(24) {
-            e.restart(FEW);
-            let env = environment(e, &[Bind { func: f, call, is_new }]);
-            for v in e.eval(callee, &env) {
-                if let Val::Func(g, _) = v
-                    && !out.contains(&(g, at, false))
-                {
-                    out.push((g, at, false));
+    let mut next: Vec<Vec<Bind>> = vec![Vec::new()];
+    let mut looks = 0;
+    while let Some(binds) = next.pop() {
+        e.restart(FEW);
+        let env = environment(e, &binds);
+        for v in e.eval(callee, &env) {
+            match v {
+                Val::Func(g, _) if !binds.is_empty() && !out.contains(&(g, at, false)) => out.push((g, at, false)),
+                Val::Open(f) if binds.len() < 2 && !binds.iter().any(|b| b.func == f) => {
+                    for &(call, is_new) in callers.get(&f).into_iter().flatten().take(24) {
+                        looks += 1;
+                        if looks > LOOKS {
+                            return;
+                        }
+                        let bind = Bind { func: f, call, is_new };
+                        next.push(binds.iter().copied().chain([bind]).collect());
+                    }
                 }
+                _ => {}
             }
         }
     }
 }
 
+/// The parameters that are given a method named for a verb.
+fn verbs(w: &World, callers: &Callers) -> FxHashSet<(At, Id)> {
+    let mut out = FxHashSet::default();
+    for (&f, calls) in callers {
+        for &(call, _) in calls {
+            let s = w.script(call);
+            let Node::Call(_, args) = s.node(call.id) else { continue };
+            for (i, &a) in s.list(args).iter().enumerate() {
+                if matches!(s.node(a), Node::Member(_, n) if Method::verb(w.str(n)).is_some()) {
+                    out.insert((f, i as Id));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The functions a request may be sent from: those that use what a browser
 /// sends with, and those that call them.
-fn sending(w: &World, sites: &[(At, Id)], callers: &Callers, owner: &FxHashMap<At, Id>) -> FxHashSet<At> {
+fn sending(
+    w: &World,
+    sites: &[(At, Id)],
+    callers: &Callers,
+    owner: &FxHashMap<At, Id>,
+    verbs: &FxHashSet<(At, Id)>,
+) -> FxHashSet<At> {
     let mut out = FxHashSet::default();
     let mut next: Vec<At> = Vec::new();
     let mut add = |f: At, next: &mut Vec<At>| {
@@ -521,6 +551,7 @@ fn sending(w: &World, sites: &[(At, Id)], callers: &Callers, owner: &FxHashMap<A
         }
         let name = match c {
             Node::Global(n) | Node::Member(_, n) => w.str(n),
+            Node::Param(f, i) if verbs.contains(&(At { file: at.file, id: f }, i)) => "fetch",
             _ => continue,
         };
         if matches!(name, "fetch" | "XMLHttpRequest" | "send" | "sendBeacon") {
@@ -964,8 +995,14 @@ impl Finder<'_> {
         // no route
         let partial: FxHashSet<String> =
             shapes.iter().flatten().filter(|s| s.partial).map(|s| s.path.clone()).collect();
+        // `/${base ?? ""}/path` with a base not known: where there is none, the
+        // path is told whole
+        let whole: FxHashSet<String> = shapes.iter().flatten().map(|s| format!("/{{x}}{}", s.path)).collect();
         for (r, shape) in requests.into_iter().zip(shapes) {
             let Some(mut shape) = shape else { continue };
+            if whole.contains(&shape.path) {
+                continue;
+            }
             if r.bare || !shape.partial && partial.contains(&shape.path) {
                 continue;
             }
@@ -1162,19 +1199,43 @@ impl Finder<'_> {
                         || matches!(v, Val::Client(_))
                         || base != Base::None
                         || e.identity(v).is_some_and(|i| self.evidence.contains(&i));
+                    let from = out.len();
+                    self.sent(e, &mut out, verb, &base, client, list, at, env, name == k.request);
                     // `model.get("name")`: what it is made on is not known, and
                     // nothing else says that it sends
-                    let sends = library || matches!(v, Val::Client(_)) || base != Base::Unknown;
-                    if !sends && arg(0).is_some_and(|a| self.is_key(&a)) {
-                        continue;
+                    if !(library || matches!(v, Val::Client(_)) || base != Base::Unknown) {
+                        for r in &mut out[from..] {
+                            r.bare |= self.is_key(&r.url);
+                        }
                     }
-                    self.sent(e, &mut out, verb, &base, client, list, at, env, name == k.request);
                 }
                 return out;
             }
         }
 
         let callees = e.eval(here(callee), env);
+        if !self.verbs.is_empty()
+            && let Some(verb) = self.handed_verb(e, here(callee), env)
+        {
+            let Some((of, verb)) = verb else {
+                // a call of the function tells whose method it is
+                if arg(0).is_some() {
+                    out.push(Request {
+                        guess: true,
+                        bare: true,
+                        ..Request::new(smallvec![Part::Unknown], smallvec![None])
+                    });
+                }
+                return out;
+            };
+            for v in e.eval(of.0, &of.1) {
+                if let Some(base) = self.base(e, &v, false) {
+                    let client = matches!(v, Val::Client(_)) || base != Base::None;
+                    self.sent(e, &mut out, Some(verb), &base, client, list, at, env, false);
+                }
+            }
+            return out;
+        }
         for f in &callees {
             match f {
                 Val::Extern(n) => {
@@ -1203,6 +1264,31 @@ impl Finder<'_> {
             }
         }
         out
+    }
+
+    /// Whether a callee is a parameter given methods of clients. If so, whose
+    /// method the call being read gives, where that is known.
+    #[allow(clippy::type_complexity, reason = "a place and what it is read in")]
+    fn handed_verb(&self, e: &Eval, callee: At, env: &Env) -> Option<Option<((At, Env), Method)>> {
+        let s = self.w.script(callee);
+        let mut n = s.node(callee.id);
+        if let Node::Ref(sym) = n
+            && let [w] = s.symbols[sym as usize].writes[..]
+        {
+            n = s.node(w.value);
+        }
+        let Node::Param(f, i) = n else { return None };
+        if !self.verbs.contains(&(At { file: callee.file, id: f }, i)) {
+            return None;
+        }
+        let Some((at, env)) = e.passed(callee, env) else { return Some(None) };
+        match self.w.node(at) {
+            Node::Member(o, name) => {
+                Method::verb(self.w.str(name)).map(|m| Some(((At { file: at.file, id: o }, env), m)))
+            }
+            Node::Param(..) => Some(None),
+            _ => None,
+        }
     }
 
     /// `fetch` taken from what a function is given.
@@ -1310,12 +1396,12 @@ impl Finder<'_> {
         }
     }
 
-    /// Whether values are names written out, and none the look of an address.
-    fn is_key(&self, v: &Vals) -> bool {
-        v.iter().all(|v| match v {
-            Val::Str(t) => matches!(t[..], [Part::Lit(a)] if !self.w.str(a).contains('/')),
-            _ => false,
-        })
+    /// Whether what follows an unknown base is one word: any map is asked so.
+    fn is_key(&self, t: &Text) -> bool {
+        let [Part::Unknown, Part::Lit(slash), rest @ ..] = &t[..] else { return false };
+        self.w.str(*slash) == "/"
+            && !rest.is_empty()
+            && rest.iter().all(|p| matches!(p, Part::Lit(a) if !self.w.str(*a).contains('/')))
     }
 
     /// `client.get(url, options)`, `client(url, options)`, `client(options)`.

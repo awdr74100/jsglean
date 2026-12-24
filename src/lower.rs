@@ -622,6 +622,7 @@ impl Lower<'_> {
             Expression::NumericLiteral(n) => Node::Num(self.atom(&number(n.value))),
             Expression::BooleanLiteral(b) => Node::Bool(b.value),
             Expression::NullLiteral(_) => Node::Null,
+            Expression::RegExpLiteral(r) => Node::Regex(self.atom(&r.regex.pattern.text)),
             Expression::TemplateLiteral(t) => self.template(t),
             Expression::Identifier(r) => return self.reference(r),
             Expression::ThisExpression(_) => Node::This(self.this_func()),
