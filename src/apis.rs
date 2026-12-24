@@ -7,12 +7,12 @@
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
-use crate::eval::{Args, Base, Eval, Part, Text, Val, Vals};
 use crate::eval::FEW;
+use crate::eval::{Args, Base, Eval, Part, Text, Val, Vals};
 use crate::find::{Found, Method, fields};
 use crate::ir::*;
-use crate::{literal, shape};
 use crate::world::World;
+use crate::{literal, shape};
 
 /// How far a chain of calls or members is followed.
 const CHAIN: usize = 24;
@@ -342,9 +342,9 @@ impl<'w, 'e> Apis<'w, 'e> {
         // {uri, cache}, and a link by itself, whose address has to say so
         if let Some(uri) = self.prop(o, self.uri)
             && (self.prop(o, self.cache).is_some()
-                || self.e.eval(uri, &None).iter().any(|v| {
-                    matches!(v, Val::Str(t) if literal::strings(t).any(|a| self.w.str(a).contains("graphql")))
-                }))
+                || self.e.eval(uri, &None).iter().any(
+                    |v| matches!(v, Val::Str(t) if literal::strings(t).any(|a| self.w.str(a).contains("graphql"))),
+                ))
         {
             post(out, uri);
         }
@@ -363,8 +363,7 @@ impl<'w, 'e> Apis<'w, 'e> {
         let Node::Call(_, l) = self.w.node(at) else { return };
         let [_, props, ..] = self.w.script(at).list(l) else { return };
         let props = At { file: at.file, id: *props };
-        let (Some(action), Some(method)) =
-            (self.prop(props, self.action), self.prop(props, Some(self.w.k.method)))
+        let (Some(action), Some(method)) = (self.prop(props, self.action), self.prop(props, Some(self.w.k.method)))
         else {
             return;
         };
@@ -423,7 +422,8 @@ fn forms(html: &str) -> Vec<(&str, Method)> {
         let (mut action, mut method) = (None, Method::Get);
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-            let end = rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/')).unwrap_or(rest.len());
+            let end =
+                rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/')).unwrap_or(rest.len());
             if end == 0 {
                 break;
             }
@@ -439,9 +439,7 @@ fn forms(html: &str) -> Vec<(&str, Method)> {
                     Some(v) => v,
                     None => break,
                 },
-                _ => value.split_at(
-                    value.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(value.len()),
-                ),
+                _ => value.split_at(value.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(value.len())),
             };
             if name.eq_ignore_ascii_case("action") {
                 action = Some(value);

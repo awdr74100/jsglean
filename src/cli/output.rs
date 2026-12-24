@@ -39,7 +39,14 @@ pub struct Place {
 }
 
 /// The routes of a page as they are printed.
-pub fn records(r: Reading, sources: &[Source], base: Option<&Url>, page: &str, built: bool, context: bool) -> Vec<Record> {
+pub fn records(
+    r: Reading,
+    sources: &[Source],
+    base: Option<&Url>,
+    page: &str,
+    built: bool,
+    context: bool,
+) -> Vec<Record> {
     let mut lines: Vec<Option<Vec<usize>>> = vec![None; sources.len()];
     let mut place = |script: usize, pos: u32| {
         context.then(|| {
@@ -231,7 +238,11 @@ impl Printer {
             writeln!(self.out, "{n:>5}  {}", printable(p))?;
         }
         if rest > 0 {
-            writeln!(self.out, "       and {}", jsglean::fetch::count(rest, "more prefix").replace("prefixs", "prefixes"))?;
+            writeln!(
+                self.out,
+                "       and {}",
+                jsglean::fetch::count(rest, "more prefix").replace("prefixs", "prefixes")
+            )?;
         }
         for l in lacks {
             writeln!(self.out, "incomplete: {}", printable(l))?;

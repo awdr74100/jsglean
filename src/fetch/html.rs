@@ -263,7 +263,9 @@ mod tests {
 
     #[test]
     fn forms_become_a_script() {
-        let d = read("<form action='/s' method=POST><form><form method=dialog><form action='javascript:x()'><form action='/`${a}'>");
+        let d = read(
+            "<form action='/s' method=POST><form><form method=dialog><form action='javascript:x()'><form action='/`${a}'>",
+        );
         let page = Url::parse("https://u:p@a.test/x/y").unwrap();
         assert_eq!(
             d.forms_script(&page, &page).unwrap(),

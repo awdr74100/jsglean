@@ -55,8 +55,20 @@ fn word(b: u8) -> bool {
 fn before_regex(name: &str) -> bool {
     matches!(
         name,
-        "return" | "typeof" | "case" | "in" | "of" | "do" | "else" | "delete" | "void" | "throw" | "new" | "instanceof"
-            | "await" | "yield"
+        "return"
+            | "typeof"
+            | "case"
+            | "in"
+            | "of"
+            | "do"
+            | "else"
+            | "delete"
+            | "void"
+            | "throw"
+            | "new"
+            | "instanceof"
+            | "await"
+            | "yield"
     )
 }
 
@@ -683,7 +695,13 @@ mod tests {
 
     #[test]
     fn hostile_input_ends() {
-        for s in ["`${".repeat(200_000), "(".repeat(2_000_000), "/".repeat(9), "\"\\".into(), "a+".repeat(500_000) + "\"b.js\""] {
+        for s in [
+            "`${".repeat(200_000),
+            "(".repeat(2_000_000),
+            "/".repeat(9),
+            "\"\\".into(),
+            "a+".repeat(500_000) + "\"b.js\"",
+        ] {
             let _ = Loads::read(&s);
         }
     }

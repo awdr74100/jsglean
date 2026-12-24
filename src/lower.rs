@@ -324,9 +324,7 @@ impl Lower<'_> {
                         ImportDeclarationSpecifier::ImportSpecifier(s) => {
                             (&s.local, Some(self.atom(&s.imported.name())))
                         }
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                            (&s.local, Some(self.atom("default")))
-                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, Some(self.atom("default"))),
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (&s.local, None),
                     };
                     let sym = local.symbol_id().index() as Id;
@@ -346,9 +344,7 @@ impl Lower<'_> {
             }
             ModuleDeclaration::ExportDefaultDeclaration(e) => {
                 let id = match &e.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                        self.function_declaration(f)
-                    }
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => self.function_declaration(f),
                     ExportDefaultDeclarationKind::ClassDeclaration(c) => self.class_declaration(c),
                     d => match d.as_expression() {
                         Some(e) => self.expr(e),
@@ -396,9 +392,7 @@ impl Lower<'_> {
                 for s in &e.specifiers {
                     let name = self.atom(&s.exported.name());
                     let local = self.atom(&s.local.name());
-                    self.out
-                        .exports
-                        .insert(name, Exported::From(Imported { from, name: Some(local) }));
+                    self.out.exports.insert(name, Exported::From(Imported { from, name: Some(local) }));
                 }
             }
             _ => {}
@@ -533,12 +527,8 @@ impl Lower<'_> {
     fn member_write(&mut self, m: &MemberExpression, value: Id) {
         let at = self.at;
         let (object, key) = match m {
-            MemberExpression::StaticMemberExpression(m) => {
-                (self.expr(&m.object), Some(self.atom(&m.property.name)))
-            }
-            MemberExpression::PrivateFieldExpression(m) => {
-                (self.expr(&m.object), Some(self.private(&m.field.name)))
-            }
+            MemberExpression::StaticMemberExpression(m) => (self.expr(&m.object), Some(self.atom(&m.property.name))),
+            MemberExpression::PrivateFieldExpression(m) => (self.expr(&m.object), Some(self.private(&m.field.name))),
             MemberExpression::ComputedMemberExpression(m) => {
                 let o = self.expr(&m.object);
                 let k = self.expr(&m.expression);
@@ -981,9 +971,7 @@ impl Lower<'_> {
                 ObjectPropertyKind::ObjectProperty(p) => {
                     let key = self.key(&p.key);
                     let value = match &p.value {
-                        Expression::FunctionExpression(f) if f.id.is_none() => {
-                            self.function(f, Owner::Object(id))
-                        }
+                        Expression::FunctionExpression(f) if f.id.is_none() => self.function(f, Owner::Object(id)),
                         e => self.expr(e),
                     };
                     props.push(self.prop(key, value, PropKind::Value));
@@ -1199,9 +1187,7 @@ fn old_classes(s: &mut Script, names: &Names) {
         if w.key == Some(prototype)
             && let (Node::Ref(sym), Node::Object(l)) = (s.node(w.object), s.node(w.write.value))
         {
-            found.extend(
-                s.entries(l).iter().filter(|p| p.kind == PropKind::Value).map(|p| (sym, p.key, p.value)),
-            );
+            found.extend(s.entries(l).iter().filter(|p| p.kind == PropKind::Value).map(|p| (sym, p.key, p.value)));
         }
     }
     for site in &s.sites {
@@ -1248,11 +1234,6 @@ fn old_classes(s: &mut Script, names: &Names) {
             }
             s.funcs[m as usize].owner = Owner::Class(c);
         }
-        s.classes[c as usize].members.push(ClassMember {
-            key,
-            value,
-            is_static: false,
-            kind: PropKind::Value,
-        });
+        s.classes[c as usize].members.push(ClassMember { key, value, is_static: false, kind: PropKind::Value });
     }
 }

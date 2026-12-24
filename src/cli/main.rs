@@ -21,7 +21,10 @@ use std::{
 use args::{Args, Ask, USAGE};
 use jsglean::{
     Source,
-    fetch::{self, Options, count, net::{Client, shown}},
+    fetch::{
+        self, Options, count,
+        net::{Client, shown},
+    },
     worker::{self, Limits},
 };
 use output::{Printer, Record, printable, records};
@@ -399,7 +402,10 @@ fn read_file(p: &Path, lacks: &mut Vec<String>) -> io::Result<Source> {
     };
     if b.len() > SCRIPT {
         b.truncate(SCRIPT);
-        lacks.push(format!("{}: read only the first {SCRIPT} bytes", if stdin { "standard input".into() } else { p.display().to_string() }));
+        lacks.push(format!(
+            "{}: read only the first {SCRIPT} bytes",
+            if stdin { "standard input".into() } else { p.display().to_string() }
+        ));
     }
     let text = String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok(Source { url, text })

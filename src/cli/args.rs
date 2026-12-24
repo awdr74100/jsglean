@@ -143,9 +143,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Ask, String> {
             }
             "proxy" => {
                 let p = value()?;
-                let ok = Url::parse(&p).ok().filter(|u| {
-                    matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") && u.has_host()
-                });
+                let ok = Url::parse(&p)
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") && u.has_host());
                 if ok.is_none() {
                     let told = Url::parse(&p).map_or("(not shown)".into(), |u| shown(&u));
                     return Err(wrong(&format!("http://, https://, socks5:// or socks5h://host:port, got {told}")));
@@ -260,7 +260,10 @@ mod tests {
         assert_eq!(duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(duration("2"), Some(Duration::from_secs(2)));
         assert_eq!(["", "s", "-1s", "1x", "nan", "1e30"].map(duration), [None; 6]);
-        assert_eq!((size("512M"), size("1.5GiB"), size("0"), size("x")), (Some(512 << 20), Some(3 << 29), Some(0), None));
+        assert_eq!(
+            (size("512M"), size("1.5GiB"), size("0"), size("x")),
+            (Some(512 << 20), Some(3 << 29), Some(0), None)
+        );
     }
 
     #[test]
@@ -292,9 +295,30 @@ mod tests {
     #[test]
     fn the_help_names_every_flag() {
         for f in [
-            "u", "l", "f", "base", "jsonl", "built", "context", "limit", "summary", "o", "silent", "max-time",
-            "max-memory", "max-requests", "c", "rate", "timeout", "scope", "H", "proxy", "insecure", "user-agent",
-            "version", "h",
+            "u",
+            "l",
+            "f",
+            "base",
+            "jsonl",
+            "built",
+            "context",
+            "limit",
+            "summary",
+            "o",
+            "silent",
+            "max-time",
+            "max-memory",
+            "max-requests",
+            "c",
+            "rate",
+            "timeout",
+            "scope",
+            "H",
+            "proxy",
+            "insecure",
+            "user-agent",
+            "version",
+            "h",
         ] {
             assert!(USAGE.contains(&format!("\n  -{f} ")), "{f}");
         }

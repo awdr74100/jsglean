@@ -2,12 +2,7 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::{
-    eval::Part,
-    ir::*,
-    shape,
-    world::World,
-};
+use crate::{eval::Part, ir::*, shape, world::World};
 
 /// Reads a string as a route's path, if it can be one. Its placeholders,
 /// `{id}`, `:id` and `{{id}}`, become `{x}`.
@@ -66,9 +61,9 @@ pub fn find(w: &World, used: &FxHashSet<Atom>, routes: &FxHashSet<&str>) -> Vec<
                 Node::Str(a) if !inner.contains(&id) => {
                     let text = w.str(*a);
                     if used.contains(a)
-                        && !routes.iter().any(|r| {
-                            r.strip_prefix(text.trim_end_matches('/')).is_some_and(|r| r.starts_with("/{x}"))
-                        })
+                        && !routes
+                            .iter()
+                            .any(|r| r.strip_prefix(text.trim_end_matches('/')).is_some_and(|r| r.starts_with("/{x}")))
                     {
                         continue;
                     }

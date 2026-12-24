@@ -16,7 +16,7 @@ use ureq::{
     tls::TlsConfig,
     unversioned::{
         resolver::{ResolvedSocketAddrs, Resolver},
-        transport::{DefaultConnector, NextTimeout},
+        transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport},
     },
 };
 use url::Url;
@@ -105,10 +105,89 @@ impl Resolver for Pinned {
         let allowed = found.iter().filter(|a| proxy || !self.guarded || !is_private(a.ip()));
         allowed.take(16).for_each(|a| out.push(*a));
         if out.is_empty() {
-            return Err(if found.is_empty() { ureq::Error::HostNotFound } else { ureq::Error::Other(Box::new(Error::Private)) });
+            return Err(if found.is_empty() {
+                ureq::Error::HostNotFound
+            } else {
+                ureq::Error::Other(Box::new(Error::Private))
+            });
         }
         Ok(out)
     }
+}
+
+/// Connects to an HTTP proxy, whatever host is asked for.
+#[derive(Debug)]
+struct ToProxy {
+    pins: Arc<Pins>,
+    host: String,
+    port: u16,
+}
+
+impl Resolver for ToProxy {
+    fn resolve(&self, _: &Uri, _: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let within = if timeout.after.is_not_happening() { Duration::from_secs(60) } else { *timeout.after };
+        let mut out = self.empty();
+        self.pins.find(&self.host, self.port, within)?.iter().take(16).for_each(|a| out.push(*a));
+        if out.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(out) }
+    }
+}
+
+/// Asks a proxy for a whole address, `GET http://host/path`: many allow a
+/// tunnel to HTTPS only.
+#[derive(Debug)]
+struct Whole;
+
+#[derive(Debug)]
+struct WholeTransport<T> {
+    inner: T,
+    /// `http://host:port`
+    origin: String,
+}
+
+impl<T: Transport> Connector<T> for Whole {
+    type Out = WholeTransport<T>;
+
+    fn connect(&self, to: &ConnectionDetails, on: Option<T>) -> Result<Option<Self::Out>, ureq::Error> {
+        let host = to.uri.authority().map(ToString::to_string).unwrap_or_default();
+        Ok(on.map(|inner| WholeTransport { inner, origin: format!("http://{host}") }))
+    }
+}
+
+impl<T: Transport> Transport for WholeTransport<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        const VERB: &[u8] = b"GET ";
+        let out = self.inner.buffers().output();
+        let mut size = amount;
+        if out[..amount].starts_with(b"GET /") {
+            size += self.origin.len();
+            if size > out.len() {
+                return Err(ureq::Error::Other("the request's headers are too large".into()));
+            }
+            out.copy_within(VERB.len()..amount, VERB.len() + self.origin.len());
+            out[VERB.len()..VERB.len() + self.origin.len()].copy_from_slice(self.origin.as_bytes());
+        }
+        self.inner.transmit_output(size, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+}
+
+/// Plain HTTP by way of an HTTP proxy.
+struct Relay {
+    agent: Agent,
+    /// For hosts the environment says not to use the proxy for.
+    proxy: Proxy,
+    signed: Option<String>,
 }
 
 /// Keeps requests to one host apart.
@@ -159,6 +238,7 @@ pub struct Client {
     pins: Arc<Pins>,
     pace: Pace,
     proxied: bool,
+    relay: Option<Relay>,
     options: Options,
     cache: Mutex<Cache>,
 }
@@ -181,15 +261,27 @@ impl Client {
             None => Proxy::try_from_env(),
         };
         let pins = Arc::new(Pins::default());
-        let agent = |guarded| {
-            let config = Agent::config_builder()
-                .proxy(proxy.clone())
+        let config = |proxy| {
+            Agent::config_builder()
+                .proxy(proxy)
                 .http_status_as_error(false)
                 .max_redirects(0)
                 .max_redirects_will_error(false)
                 .max_idle_connections_per_host(4)
                 .tls_config(TlsConfig::builder().disable_verification(options.insecure).build())
-                .build();
+                .build()
+        };
+        let relay = proxy.as_ref().filter(|p| p.uri().scheme_str() == Some("http")).map(|p| {
+            let to = ToProxy { pins: pins.clone(), host: p.host().to_owned(), port: p.port() };
+            let signed = p.username().map(|u| {
+                let pair = format!("{}:{}", percent(u), percent(p.password().unwrap_or_default()));
+                format!("Basic {}", base64(pair.as_bytes()))
+            });
+            let agent = Agent::with_parts(config(None), DefaultConnector::default().chain(Whole), to);
+            Relay { agent, proxy: p.clone(), signed }
+        });
+        let agent = |guarded| {
+            let config = config(proxy.clone());
             let named = proxy.as_ref().map(|p| (p.host().to_owned(), p.port()));
             Agent::with_parts(config, DefaultConnector::default(), Pinned { pins: pins.clone(), guarded, proxy: named })
         };
@@ -197,6 +289,7 @@ impl Client {
             guarded: agent(true),
             open: agent(false),
             proxied: proxy.is_some(),
+            relay,
             pins: pins.clone(),
             pace: Pace::default(),
             cache: Mutex::default(),
@@ -333,8 +426,17 @@ impl Client {
         let _ = bare.set_username("");
         let _ = bare.set_password(None);
         bare.set_fragment(None);
-        let agent = if private { &self.open } else { &self.guarded };
-        let mut req = agent.get(bare.as_str());
+        let uri: Uri = bare.as_str().parse().map_err(|_| Error::Other("not an address that can be asked".into()))?;
+        let relay = self.relay.as_ref().filter(|r| at.scheme() == "http" && !r.proxy.is_no_proxy(&uri));
+        let agent = match relay {
+            Some(r) => &r.agent,
+            None if private => &self.open,
+            None => &self.guarded,
+        };
+        let mut req = agent.get(uri);
+        if let Some(signed) = relay.and_then(|r| r.signed.as_ref()) {
+            req = req.header("proxy-authorization", signed);
+        }
         let mut agent_given = false;
         if rules.trusted(at) {
             let mut signed = false;
@@ -452,7 +554,10 @@ mod tests {
 
     #[test]
     fn base64_is_padded() {
-        assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+        assert_eq!(
+            ["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())),
+            ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]
+        );
     }
 
     #[test]
@@ -466,9 +571,7 @@ mod tests {
             let agent = Agent::with_parts(Config::default(), DefaultConnector::default(), r);
             agent.get("http://a.example.com/").config().timeout_global(Some(Duration::from_secs(1))).build().call()
         };
-        let refused = |r: Result<_, ureq::Error>| {
-            matches!(r, Err(ureq::Error::Other(e)) if matches!(e.downcast_ref(), Some(Error::Private)))
-        };
+        let refused = |r: Result<_, ureq::Error>| matches!(r, Err(ureq::Error::Other(e)) if matches!(e.downcast_ref(), Some(Error::Private)));
         assert!(refused(ask(true)));
         assert!(!refused(ask(false)));
     }

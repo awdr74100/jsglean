@@ -71,7 +71,12 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
     let mut s = String::new();
     // the page's own address, and what is added to it
     let t = match t.iter().rposition(|p| matches!(p, Part::Page)) {
-        Some(i) if t[..i].iter().all(|p| matches!(p, Part::Origin | Part::Protocol | Part::Host) || matches!(p, Part::Lit(a) if w.str(*a) == "//")) => {
+        Some(i)
+            if t[..i].iter().all(|p| {
+                matches!(p, Part::Origin | Part::Protocol | Part::Host)
+                    || matches!(p, Part::Lit(a) if w.str(*a) == "//")
+            }) =>
+        {
             let rest = &t[i + 1..];
             match rest.first() {
                 Some(Part::Lit(a)) if w.str(*a) == "/" => &rest[1..],
@@ -201,9 +206,10 @@ fn placeholders(path: &str) -> Option<String> {
         }
         let named = seg.strip_prefix('<').and_then(|s| s.strip_suffix('>')).is_some_and(name)
             || seg.strip_prefix(':').is_some_and(name)
-            || seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')).is_some_and(|s| {
-                name(s.trim_start_matches('{').trim_end_matches('}'))
-            });
+            || seg
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .is_some_and(|s| name(s.trim_start_matches('{').trim_end_matches('}')));
         if named {
             out.push_str("{x}");
         } else if seg.contains(X) {
@@ -244,8 +250,8 @@ fn placeholders(path: &str) -> Option<String> {
 /// Whether a path names a file a page loads.
 pub fn is_static(path: &str) -> bool {
     const ENDS: [&str; 28] = [
-        "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "bmp", "css", "map", "woff", "woff2", "ttf",
-        "otf", "eot", "mp4", "webm", "mp3", "wav", "pdf", "js", "mjs", "vue", "wasm", "glb", "hdr", "html",
+        "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "bmp", "css", "map", "woff", "woff2", "ttf", "otf",
+        "eot", "mp4", "webm", "mp3", "wav", "pdf", "js", "mjs", "vue", "wasm", "glb", "hdr", "html",
     ];
     path.rsplit_once('.').is_some_and(|(_, e)| ENDS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }

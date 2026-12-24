@@ -104,7 +104,11 @@ fn a_page_is_read_with_the_chunks_it_loads_later() {
     let (out, err, code) = run(&["-u", &format!("http://127.0.0.1:{}/app/", s.port), "-built", "-rate", "1000"]);
     let mut got: Vec<String> = out.lines().map(|l| l.replace(&format!("http://127.0.0.1:{}", s.port), "")).collect();
     got.sort();
-    assert_eq!((got, code), (["DELETE /api/v2/users/{x}", "GET /inline", "GET /lazy", "POST /login"].map(Into::into).to_vec(), 0), "{err}");
+    assert_eq!(
+        (got, code),
+        (["DELETE /api/v2/users/{x}", "GET /inline", "GET /lazy", "POST /login"].map(Into::into).to_vec(), 0),
+        "{err}"
+    );
     assert!(s.asked.lock().unwrap().iter().all(|h| h.starts_with("GET ")));
 }
 
@@ -114,7 +118,12 @@ fn headers_stay_on_the_site() {
     let to = other.port;
     let s = serve(|port| {
         vec![
-            ("/", 200, "Content-Type: text/html", format!("<script src=/a.js></script><script src=http://localhost:{to}/x.js></script>")),
+            (
+                "/",
+                200,
+                "Content-Type: text/html",
+                format!("<script src=/a.js></script><script src=http://localhost:{to}/x.js></script>"),
+            ),
             ("/a.js", 200, "", format!("fetch('/a');//{port}")),
         ]
     });
@@ -130,11 +139,33 @@ fn headers_stay_on_the_site() {
 }
 
 #[test]
+fn an_http_proxy_is_asked_for_whole_addresses() {
+    let page = "Content-Type: text/html";
+    let s = serve(|_| {
+        vec![
+            ("http://app.example.com/", 200, page, "<script src=/a.js></script>".into()),
+            ("http://app.example.com/a.js", 200, "", "fetch('/proxied')".into()),
+        ]
+    });
+    let proxy = format!("http://me:pass@127.0.0.1:{}", s.port);
+    let (out, err, code) = run(&["-u", "http://app.example.com/", "-proxy", &proxy]);
+    assert_eq!((out.as_str(), code), ("GET http://app.example.com/proxied\n", 0), "{err}");
+    let asked = s.asked.lock().unwrap();
+    assert!(asked.iter().all(|h| h.to_lowercase().contains("\r\nhost: app.example.com\r\n")), "{asked:?}");
+    assert!(asked.iter().all(|h| h.contains("Basic bWU6cGFzcw==")), "{asked:?}");
+}
+
+#[test]
 fn redirects_are_held_to_the_scope() {
     let s = serve(|_| {
         vec![
             ("/", 302, "Location: /home", String::new()),
-            ("/home", 200, "Content-Type: text/html", "<script src=/a.js></script><script src=/loop.js></script>".into()),
+            (
+                "/home",
+                200,
+                "Content-Type: text/html",
+                "<script src=/a.js></script><script src=/loop.js></script>".into(),
+            ),
             ("/a.js", 301, "Location: http://localhost:1/a.js", String::new()),
             ("/loop.js", 302, "Location: /loop.js", String::new()),
         ]
@@ -207,7 +238,8 @@ fn an_interrupt_keeps_what_was_found() {
 #[test]
 fn hostile_scripts_cost_only_themselves() {
     let d = dir("hostile");
-    std::fs::write(d.join("deep.js"), format!("a={}1{};b='/api/deep'", "(".repeat(1_000_000), ")".repeat(1_000_000))).unwrap();
+    std::fs::write(d.join("deep.js"), format!("a={}1{};b='/api/deep'", "(".repeat(1_000_000), ")".repeat(1_000_000)))
+        .unwrap();
     std::fs::write(d.join("good.js"), "fetch('/good')").unwrap();
     std::fs::write(d.join("cut.js"), "fetch('/cut');b='/api/cut';function(").unwrap();
     let (out, err, code) = run(&["-f", d.to_str().unwrap()]);
@@ -217,7 +249,10 @@ fn hostile_scripts_cost_only_themselves() {
 
 #[test]
 fn scripts_come_from_standard_input_too() {
-    assert_eq!(feed(&["-f", "-", "-base", "https://u:p@a.test/x/"], "fetch('/two')"), ("GET https://a.test/two\n".into(), String::new(), 0));
+    assert_eq!(
+        feed(&["-f", "-", "-base", "https://u:p@a.test/x/"], "fetch('/two')"),
+        ("GET https://a.test/two\n".into(), String::new(), 0)
+    );
     let (out, err, code) = feed(&[], "# none\n\nftp://u:secret@a.test\n");
     assert!(out.is_empty() && err.contains("not an http(s) URL") && !err.contains("secret") && code == 1, "{err}");
 }
@@ -226,7 +261,12 @@ fn scripts_come_from_standard_input_too() {
 fn output_can_be_bounded_and_placed() {
     let js = "fetch('/one');\n  fetch('/two',{method:'POST',body:JSON.stringify({n:1})});fetch('/three')";
     let (out, err, _) = feed(&["-f", "-", "-limit", "1", "-jsonl"], js);
-    assert!(out.lines().count() == 2 && out.ends_with("{\"count\":2,\"kind\":\"omitted\"}\n") && err.contains("2 more routes"), "{out}{err}");
+    assert!(
+        out.lines().count() == 2
+            && out.ends_with("{\"count\":2,\"kind\":\"omitted\"}\n")
+            && err.contains("2 more routes"),
+        "{out}{err}"
+    );
     let (out, _, _) = feed(&["-f", "-", "-context"], js);
     assert!(out.contains("POST /two\tstdin:/script.js:2:3\t"), "{out}");
     let (out, _, _) = feed(&["-f", "-", "-summary"], js);

@@ -466,8 +466,7 @@ impl Script {
     /// The functions that treat their parameters as a bundler's modules do.
     fn module_functions(&self, k: &Keys) -> FxHashSet<Id> {
         let is = |f: Id, n: Id, i: usize| {
-            f != TOP
-                && matches!(self.node(n), Node::Ref(s) if self.funcs[f as usize].param_syms.get(i) == Some(&s))
+            f != TOP && matches!(self.node(n), Node::Ref(s) if self.funcs[f as usize].param_syms.get(i) == Some(&s))
         };
         let calls = self.sites.iter().filter(|site| {
             let f = site.func;
@@ -476,8 +475,7 @@ impl Script {
             match self.node(callee) {
                 // require(id)
                 Node::Ref(_) => {
-                    is(f, callee, 2)
-                        && matches!(first.map(|a| self.node(a)), Some(Node::Num(_) | Node::Str(_)))
+                    is(f, callee, 2) && matches!(first.map(|a| self.node(a)), Some(Node::Num(_) | Node::Str(_)))
                 }
                 Node::Member(o, name) => {
                     is(f, o, 2) && first.is_some_and(|a| is(f, a, 1))

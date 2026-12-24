@@ -134,7 +134,11 @@ pub enum Base {
 #[derive(Clone, Debug)]
 pub enum Args {
     /// Those of a call, read where the call is; `skip` for `f.call(this, …)`.
-    Site { call: At, env: Env, skip: usize },
+    Site {
+        call: At,
+        env: Env,
+        skip: usize,
+    },
     Given(Vec<Vals>),
 }
 
@@ -467,9 +471,7 @@ impl<'w> Eval<'w> {
                         PropKind::Spread => Entry::Spread(self.eval(here(p.value), env)),
                         PropKind::Computed(key) => match &self.eval(here(key), env)[..] {
                             [Val::Str(t)] => match t[..] {
-                                [Part::Lit(key)] => {
-                                    Entry::Member(key, here(p.value), env.clone(), false)
-                                }
+                                [Part::Lit(key)] => Entry::Member(key, here(p.value), env.clone(), false),
                                 _ => Entry::Anything,
                             },
                             _ => Entry::Anything,
@@ -509,8 +511,8 @@ impl<'w> Eval<'w> {
                 let owner = s.funcs[f as usize].owner;
                 let mut e = env;
                 while let Some(fr) = e {
-                    let is = fr.func == here(f)
-                        || matches!((owner, fr.class), (Owner::Class(c), Some(d)) if d == here(c));
+                    let is =
+                        fr.func == here(f) || matches!((owner, fr.class), (Owner::Class(c), Some(d)) if d == here(c));
                     if is && let Some(t) = &fr.this {
                         return one(t.clone());
                     }
@@ -529,9 +531,7 @@ impl<'w> Eval<'w> {
                 while let Some(fr) = e {
                     if fr.func == here(f) {
                         return match self.arguments(&fr.args) {
-                            Some(a) => {
-                                one(Val::Array(Rc::new(a.into_iter().skip(i as usize).collect())))
-                            }
+                            Some(a) => one(Val::Array(Rc::new(a.into_iter().skip(i as usize).collect()))),
                             None => one(Val::Unknown),
                         };
                     }
@@ -555,14 +555,7 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn either(
-        &self,
-        a: At,
-        b: At,
-        env: &Env,
-        truth: impl Fn(&Val) -> Option<bool>,
-        and: bool,
-    ) -> Vals {
+    fn either(&self, a: At, b: At, env: &Env, truth: impl Fn(&Val) -> Option<bool>, and: bool) -> Vals {
         let mut out = Vals::new();
         let mut right = false;
         for v in self.eval(a, env) {
@@ -588,9 +581,8 @@ impl<'w> Eval<'w> {
                 return out;
             }
             if !and && out.iter().any(blank) {
-                match &b[..] {
-                    [Val::Str(_)] => out.retain(|v| !blank(v)),
-                    _ => {}
+                if let [Val::Str(_)] = &b[..] {
+                    out.retain(|v| !blank(v))
                 }
             }
             b.into_iter().for_each(|v| add(&mut out, v));
@@ -668,11 +660,8 @@ impl<'w> Eval<'w> {
                 let mut past = vec![(writes[0].pos, v.clone())];
                 for w in &writes[1..] {
                     let runs = self.runs(id.file, w, env, Some((id, &past)));
-                    let next = if runs == Some(false) {
-                        Vals::new()
-                    } else {
-                        self.holding(id, &v, || self.eval(at(w), env))
-                    };
+                    let next =
+                        if runs == Some(false) { Vals::new() } else { self.holding(id, &v, || self.eval(at(w), env)) };
                     if runs != Some(true) {
                         next.into_iter().for_each(|n| add(&mut v, n));
                     } else {
@@ -702,9 +691,7 @@ impl<'w> Eval<'w> {
                         let value = at(&w.write);
                         entries.push(match (w.key, s.node(w.write.value)) {
                             _ if !same => w.key.map_or(Entry::Anything, |k| Entry::Known(k, one(Val::Unknown))),
-                            (None, Node::Spread(v)) => {
-                                Entry::Spread(self.eval(At { file: id.file, id: v }, env))
-                            }
+                            (None, Node::Spread(v)) => Entry::Spread(self.eval(At { file: id.file, id: v }, env)),
                             (None, _) => Entry::Anything,
                             (Some(k), _) => Entry::Member(k, value, env.clone(), runs != Some(true)),
                         });
@@ -744,9 +731,8 @@ impl<'w> Eval<'w> {
                 let mut told = SmallVec::<[Option<bool>; 2]>::new();
                 let test = At { file, id: g.test };
                 let pos = self.w.script(test).pos[g.test as usize];
-                let then = past.and_then(|(id, p)| {
-                    p.iter().rev().find(|(at, _)| *at < pos).or(p.first()).map(|(_, v)| (id, v))
-                });
+                let then = past
+                    .and_then(|(id, p)| p.iter().rev().find(|(at, _)| *at < pos).or(p.first()).map(|(_, v)| (id, v)));
                 let tested = match then {
                     Some((id, v)) => self.holding(id, v, || self.eval(test, env)),
                     None => self.eval(test, env),
@@ -860,8 +846,7 @@ impl<'w> Eval<'w> {
                         let whole = self.last(at);
                         if key == k.default {
                             // module.exports is what an interop calls default
-                            let own: Vals =
-                                whole.iter().flat_map(|v| self.member(v, key)).collect();
+                            let own: Vals = whole.iter().flat_map(|v| self.member(v, key)).collect();
                             if own.iter().all(|v| matches!(v, Val::Undef | Val::Unknown)) {
                                 return whole;
                             }
@@ -1064,12 +1049,8 @@ impl<'w> Eval<'w> {
                     && !self.w.assigned.contains(&m.key)
             })
         };
-        let writes: SmallVec<[&Write; 2]> = c
-            .fields
-            .iter()
-            .filter(|(n, w)| *n == Some(key) && !bound(w) && !idle(w))
-            .map(|(_, w)| w)
-            .collect();
+        let writes: SmallVec<[&Write; 2]> =
+            c.fields.iter().filter(|(n, w)| *n == Some(key) && !bound(w) && !idle(w)).map(|(_, w)| w).collect();
         let empty = |w: &Write| matches!(s.node(w.value), Node::Undef | Node::Null);
         let set: SmallVec<[&Write; 2]> = writes.iter().copied().filter(|w| !empty(w)).collect();
         match set[..] {
@@ -1245,9 +1226,7 @@ impl<'w> Eval<'w> {
                     (None, [w]) => Some(At { file: at.file, id: w.value }),
                     _ => None,
                 },
-                Node::Global(name) if self.w.global(name).is_none() => {
-                    self.w.undeclared.get(&name).copied().flatten()
-                }
+                Node::Global(name) if self.w.global(name).is_none() => self.w.undeclared.get(&name).copied().flatten(),
                 Node::Member(o, key) => match self.eval(At { file: at.file, id: o }, &None)[..] {
                     [Val::Module(m)] => {
                         let m = &self.w.modules[m as usize];
@@ -1285,9 +1264,7 @@ impl<'w> Eval<'w> {
         let s = &self.w.scripts[file as usize];
         match s.exports.get(&name) {
             Some(Exported::Value(id)) => Some(At { file, id: *id }),
-            Some(Exported::From(i)) if deep < 20 => {
-                self.export_site(self.w.file(file, i.from)?, i.name?, deep + 1)
-            }
+            Some(Exported::From(i)) if deep < 20 => self.export_site(self.w.file(file, i.from)?, i.name?, deep + 1),
             _ => None,
         }
     }
@@ -1442,9 +1419,7 @@ impl<'w> Eval<'w> {
                             match f {
                                 Val::Func(f, fenv) => {
                                     let this = this_for(v);
-                                    self.apply(f, &fenv, site(0), this)
-                                        .into_iter()
-                                        .for_each(|v| add(&mut out, v));
+                                    self.apply(f, &fenv, site(0), this).into_iter().for_each(|v| add(&mut out, v));
                                 }
                                 _ => add(&mut out, Val::Result(at)),
                             }
@@ -1558,14 +1533,10 @@ impl<'w> Eval<'w> {
             Some([m]) => one(Val::Module(*m)),
             // two builds use one id: the one of this script, if it has one
             Some(all) => {
-                let own = all.iter().find(|&&m| {
-                    self.w.modules[m as usize].func.is_some_and(|f| f.file == file)
-                });
+                let own = all.iter().find(|&&m| self.w.modules[m as usize].func.is_some_and(|f| f.file == file));
                 one(own.map_or(Val::Unknown, |m| Val::Module(*m)))
             }
-            None => {
-                one(Val::Extern(self.w.names.get_or_intern(format!("{}#default", self.w.str(key)))))
-            }
+            None => one(Val::Extern(self.w.names.get_or_intern(format!("{}#default", self.w.str(key))))),
         }
     }
 
@@ -1657,10 +1628,7 @@ impl<'w> Eval<'w> {
                 if name == k.map {
                     let f = arg(0)?;
                     let [Val::Func(f, fenv)] = &f[..] else { return Some(one(Val::Unknown)) };
-                    let items = a
-                        .iter()
-                        .map(|i| self.apply(*f, fenv, Args::Given(vec![i.clone()]), None))
-                        .collect();
+                    let items = a.iter().map(|i| self.apply(*f, fenv, Args::Given(vec![i.clone()]), None)).collect();
                     return Some(one(Val::Array(Rc::new(items))));
                 }
                 if name == k.concat {
@@ -1840,9 +1808,7 @@ impl<'w> Eval<'w> {
             let Node::Member(o, read) = s.node(arg) else { return None };
             let same = sym != TOP
                 && c.fields.iter().any(|(key, w)| {
-                    *key == Some(read)
-                        && w.func == ctor
-                        && matches!(made.node(w.value), Node::Ref(r) if r == sym)
+                    *key == Some(read) && w.func == ctor && matches!(made.node(w.value), Node::Ref(r) if r == sym)
                 });
             same.then_some(At { file: at.file, id: o })
         })

@@ -157,7 +157,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
     // who calls whom
     let calls: Vec<(At, At, bool)> = sites
         .par_chunks(CHUNK)
-          .map(|sites| {
+        .map(|sites| {
             let e = &eval();
             let mut out = Vec::new();
             for &(at, _) in sites {
@@ -206,12 +206,18 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         return (Vec::new(), FxHashSet::default());
     }
     let owner: FxHashMap<At, Id> = sites.iter().copied().collect();
-    let finder =
-        Finder { w, sending: sending(w, &sites, &callers, &owner), callers, rewrites: rewrites(&eval(), w, &sites), evidence: evidence(w), chained: chained(w, &sites) };
+    let finder = Finder {
+        w,
+        sending: sending(w, &sites, &callers, &owner),
+        callers,
+        rewrites: rewrites(&eval(), w, &sites),
+        evidence: evidence(w),
+        chained: chained(w, &sites),
+    };
 
     let mut found: Vec<(Vec<Found>, SmallVec<[At; 2]>, bool)> = sites
         .par_chunks(CHUNK / 32)
-          .map(|sites| {
+        .map(|sites| {
             let e = &eval();
             let mut out = Vec::new();
             for &(at, _) in sites {
@@ -274,9 +280,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                 }
             }
             // an address the page goes to is not one it asks
-            inner.extend(
-                s.member_writes.iter().filter(|m| m.key == Some(w.k.href)).map(|m| m.write.value),
-            );
+            inner.extend(s.member_writes.iter().filter(|m| m.key == Some(w.k.href)).map(|m| m.write.value));
             (0..s.nodes.len() as Id)
                 .filter(|id| !inner.contains(id))
                 .filter_map(|id| finder.sum(&e, At { file: file as u32, id }))
@@ -300,10 +304,8 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
             ends.insert(&p[i..]);
         }
     }
-    let sums: Vec<Found> = sums
-        .into_iter()
-        .filter(|f| !under.contains(&f.shape.path) && !ends.contains(f.shape.path.as_str()))
-        .collect();
+    let sums: Vec<Found> =
+        sums.into_iter().filter(|f| !under.contains(&f.shape.path) && !ends.contains(f.shape.path.as_str())).collect();
     all.extend(sums);
     let strings = all.iter().flat_map(|f| literal::strings(&f.from)).collect();
     (settle(all), strings)
@@ -356,9 +358,8 @@ fn settle(all: Vec<Found>) -> Vec<Found> {
     out.retain(|f| {
         (f.method.is_some()
             || !told.contains(&(f.shape.path.clone(), f.shape.partial))
-                && !(f.shape.path.contains("{x}") && told.iter().any(|(p, partial)| {
-                    *partial == f.shape.partial && covers(&f.shape.path, p)
-                })))
+                && !(f.shape.path.contains("{x}")
+                    && told.iter().any(|(p, partial)| *partial == f.shape.partial && covers(&f.shape.path, p))))
             && !(f.shape.partial && ends.contains(&(f.method, f.shape.path.clone())))
     });
     out
@@ -697,7 +698,8 @@ fn evidence(w: &World) -> FxHashSet<Identity> {
                 Node::Call(c, args) => {
                     let Node::Member(o, name) = s.node(c) else { continue };
                     let given = s.list(args).first().map(|&a| s.node(a));
-                    let based = |l| s.entries(l).iter().any(|p| matches!(w.str(p.key), "baseURL" | "baseUrl" | "prefixUrl"));
+                    let based =
+                        |l| s.entries(l).iter().any(|p| matches!(w.str(p.key), "baseURL" | "baseUrl" | "prefixUrl"));
                     (matches!(w.str(name), "create" | "extend") && matches!(given, Some(Node::Object(l)) if based(l)))
                         .then_some(o)
                 }
@@ -897,7 +899,10 @@ impl Finder<'_> {
             _ => return false,
         };
         Method::verb(name).is_some()
-            || matches!(name, "fetch" | "$fetch" | "request" | "ajax" | "axios" | "open" | "sendBeacon" | "EventSource" | "WebSocket")
+            || matches!(
+                name,
+                "fetch" | "$fetch" | "request" | "ajax" | "axios" | "open" | "sendBeacon" | "EventSource" | "WebSocket"
+            )
     }
 
     /// Reads the request a call sends, through each way its function is
@@ -933,9 +938,9 @@ impl Finder<'_> {
         {
             // what is known already is a route, if a less exact one: a search
             // that takes too long ends with it
-            let good = requests.iter().any(|r| {
-                !r.bare && !r.methods.contains(&None) && shape::route(self.w, &r.url).is_some()
-            });
+            let good = requests
+                .iter()
+                .any(|r| !r.bare && !r.methods.contains(&None) && shape::route(self.w, &r.url).is_some());
             let limit = if good { limit.min(*ways + ENOUGH) } else { limit };
             let mut whole = true;
             for &(call, is_new) in &self.callers[&f] {
@@ -1144,9 +1149,7 @@ impl Finder<'_> {
                         continue;
                     }
                     // a method of the scripts' own is read where it sends
-                    if !matches!(v, Val::Client(_))
-                        && e.member(v, name).iter().any(|m| matches!(m, Val::Func(..)))
-                    {
+                    if !matches!(v, Val::Client(_)) && e.member(v, name).iter().any(|m| matches!(m, Val::Func(..))) {
                         continue;
                     }
                     if matches!(v, Val::Extern(n) if w.str(*n) == "Object" || w.str(*n) == "Reflect") {
@@ -1159,6 +1162,12 @@ impl Finder<'_> {
                         || matches!(v, Val::Client(_))
                         || base != Base::None
                         || e.identity(v).is_some_and(|i| self.evidence.contains(&i));
+                    // `model.get("name")`: what it is made on is not known, and
+                    // nothing else says that it sends
+                    let sends = library || matches!(v, Val::Client(_)) || base != Base::Unknown;
+                    if !sends && arg(0).is_some_and(|a| self.is_key(&a)) {
+                        continue;
+                    }
                     self.sent(e, &mut out, verb, &base, client, list, at, env, name == k.request);
                 }
                 return out;
@@ -1282,9 +1291,9 @@ impl Finder<'_> {
                         }
                         None => continue,
                     },
-                    _ => e.texts(&[u.clone()]),
+                    _ => e.texts(std::slice::from_ref(&u)),
                 },
-                _ => e.texts(&[u.clone()]),
+                _ => e.texts(std::slice::from_ref(&u)),
             };
             for url in urls {
                 // a file beside the page is not one of its API's
@@ -1299,6 +1308,14 @@ impl Finder<'_> {
                 out.push(Request { body: body.clone(), ..Request::new(url, methods.clone()) });
             }
         }
+    }
+
+    /// Whether values are names written out, and none the look of an address.
+    fn is_key(&self, v: &Vals) -> bool {
+        v.iter().all(|v| match v {
+            Val::Str(t) => matches!(t[..], [Part::Lit(a)] if !self.w.str(a).contains('/')),
+            _ => false,
+        })
     }
 
     /// `client.get(url, options)`, `client(url, options)`, `client(options)`.
@@ -1363,7 +1380,7 @@ impl Finder<'_> {
                             body: body.clone(),
                             query: self.query(e, &v),
                             guess: !client,
-                        bare,
+                            bare,
                         });
                     }
                 }
@@ -1419,7 +1436,8 @@ impl Finder<'_> {
                 // an interceptor leaves alone what has its base already
                 let base = match (&base, t.first()) {
                     (Base::Known(b), Some(Part::Lit(a)))
-                        if (!client || self.rewrites.iter().any(|r| r.split_last().is_some_and(|(_, r)| r == &b[..])))
+                        if (!client
+                            || self.rewrites.iter().any(|r| r.split_last().is_some_and(|(_, r)| r == &b[..])))
                             && matches!(b[..], [Part::Lit(b)] if self.w.str(*a).starts_with(self.w.str(b))) =>
                     {
                         &Base::None
@@ -1461,7 +1479,8 @@ impl Finder<'_> {
                     let url = [k.url, k.path].into_iter().find(|&u| has(&o, u) && (u == k.url || method.is_some()));
                     let Some(url) = url else {
                         // `send({...options})`: a call of the function tells
-                        let open = |e: &Entry| matches!(e, Entry::Spread(v) if v.iter().any(|v| matches!(v, Val::Open(_))));
+                        let open =
+                            |e: &Entry| matches!(e, Entry::Spread(v) if v.iter().any(|v| matches!(v, Val::Open(_))));
                         if o.entries.iter().any(open) {
                             let bare = Request::new(smallvec![Part::Unknown], smallvec![None]);
                             out.push(Request { guess: true, bare: true, ..bare });
@@ -1511,7 +1530,7 @@ impl Finder<'_> {
                         _ => None,
                     };
                     let base = self.option_base(e, Some(&options)).or(client).unwrap_or(Base::None);
-                    for t in e.texts(&[v.clone()]) {
+                    for t in e.texts(std::slice::from_ref(&v)) {
                         if let Some(url) = shape::join(w, &base, &t) {
                             out.push(Request {
                                 url,
@@ -1727,7 +1746,6 @@ impl Finder<'_> {
         }
         out
     }
-
 }
 
 impl Request {
@@ -1779,7 +1797,6 @@ fn environment(e: &Eval, binds: &[Bind]) -> Env {
     e.bound.replace(bound);
     env
 }
-
 
 /// Whether text is a GraphQL document.
 fn document(s: &str) -> bool {
