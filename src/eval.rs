@@ -401,7 +401,11 @@ impl<'w> Eval<'w> {
             Node::Ref(sym) => self.name(at, sym, env),
             Node::Global(name) => match self.w.global(name) {
                 Some(g) => self.symbol(g, &None, u32::MAX),
-                None => one(Val::Extern(name)),
+                None => match self.w.undeclared.get(&name) {
+                    Some(Some(at)) => self.eval(*at, &None),
+                    Some(None) => one(Val::Unknown),
+                    None => one(Val::Extern(name)),
+                },
             },
             Node::Member(o, key) => {
                 // a member given to a name after it was made
@@ -1241,6 +1245,9 @@ impl<'w> Eval<'w> {
                     (None, [w]) => Some(At { file: at.file, id: w.value }),
                     _ => None,
                 },
+                Node::Global(name) if self.w.global(name).is_none() => {
+                    self.w.undeclared.get(&name).copied().flatten()
+                }
                 Node::Member(o, key) => match self.eval(At { file: at.file, id: o }, &None)[..] {
                     [Val::Module(m)] => {
                         let m = &self.w.modules[m as usize];

@@ -1,5 +1,6 @@
 //! Finds the API routes a web client's JavaScript calls, by reading it.
 
+mod apis;
 pub mod eval;
 pub mod find;
 pub mod ir;

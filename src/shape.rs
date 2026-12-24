@@ -97,6 +97,11 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
             return None;
         }
     }
+    path(&s)
+}
+
+/// The route an address written out is, `X` for each value not known.
+pub fn path(s: &str) -> Option<Shape> {
     let s = s.trim();
     // ./x of the page's own directory
     let s = s.strip_prefix('.').filter(|r| r.starts_with('/')).unwrap_or(s);

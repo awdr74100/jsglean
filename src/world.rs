@@ -33,7 +33,7 @@ keys! {
     filter = "filter", trim = "trim", to_string = "toString", origin = "origin", host = "host",
     hostname = "hostname", protocol = "protocol", href = "href", define = "defineProperty",
     base_query = "baseQuery", endpoints = "endpoints", links = "links", mutation = "mutation",
-    open = "open", stringify = "stringify", assign = "assign", empty = "", es_module = "__esModule",
+    open = "open", stringify = "stringify", assign = "assign", empty = "", dot = ".", es_module = "__esModule",
 }
 
 /// A module of a bundler's table.
@@ -76,6 +76,8 @@ pub struct World {
     /// Members every component has: `Vue.prototype.$http = client`. `None`
     /// where two are given one name.
     pub shared: FxHashMap<Atom, Option<At>>,
+    /// Names given a value without being declared; `None` where given two.
+    pub undeclared: FxHashMap<Atom, Option<At>>,
     /// Getters nothing reads.
     unread: FxHashSet<At>,
 }
@@ -99,6 +101,7 @@ impl World {
             assigned: FxHashSet::default(),
             unread: FxHashSet::default(),
             shared: FxHashMap::default(),
+            undeclared: FxHashMap::default(),
         };
         for (i, s) in w.scripts.iter().enumerate() {
             for &(name, sym) in &s.globals {
@@ -121,11 +124,16 @@ impl World {
         let properties = w.names.get_or_intern_static("globalProperties");
         for (file, s) in w.scripts.iter().enumerate() {
             for m in &s.member_writes {
+                let at = At { file: file as u32, id: m.write.value };
+                if let (Some(key), Node::Global(on)) = (m.key, s.node(m.object))
+                    && on == w.k.window
+                {
+                    w.undeclared.entry(key).and_modify(|v| *v = None).or_insert(Some(at));
+                }
                 if let (Some(key), Node::Member(_, on)) = (m.key, s.node(m.object))
                     && (on == w.k.prototype || on == properties)
                     && !matches!(s.node(m.write.value), Node::Fn(_))
                 {
-                    let at = At { file: file as u32, id: m.write.value };
                     w.shared.entry(key).and_modify(|v| *v = None).or_insert(Some(at));
                 }
             }

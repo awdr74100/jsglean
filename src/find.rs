@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
+    apis,
     eval::*,
     ir::*,
     literal,
@@ -238,6 +239,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         found.iter().filter(|(_, _, opaque)| !opaque).flat_map(|(_, u, _)| u.iter().copied()).collect();
     found.retain(|(_, u, opaque)| !opaque || !used.contains(&u[0]));
     let mut all: Vec<Found> = found.into_iter().flat_map(|(f, _, _)| f).collect();
+    all.extend(apis::find(w, &eval(), &sites));
     all.sort_by_key(|f| f.at);
     // addresses put together that nothing was seen to send
     let sums: Vec<Found> = w
@@ -359,6 +361,46 @@ fn covers(general: &str, path: &str) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The names an object's members have.
+pub(crate) fn fields(w: &World, e: &Eval, v: &[Val]) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in v {
+        match v {
+            Val::Object(o) => {
+                for entry in &o.entries {
+                    match entry {
+                        Entry::Member(k, ..) | Entry::Known(k, _) | Entry::Getter(k, ..) => {
+                            let n = w.str(*k);
+                            if shape::name(n) {
+                                out.push(n.to_owned());
+                            }
+                        }
+                        Entry::Spread(v) => out.extend(fields(w, e, v)),
+                        Entry::Anything => {}
+                    }
+                }
+            }
+            // JSON.stringify(object), new URLSearchParams(object)
+            Val::Result(at) => {
+                let s = w.script(*at);
+                let (Node::Call(c, l) | Node::New(c, l)) = s.node(at.id) else { continue };
+                let writes = match s.node(c) {
+                    Node::Member(_, n) => n == w.k.stringify,
+                    Node::Global(n) => w.str(n) == "URLSearchParams",
+                    _ => false,
+                };
+                if writes && let Some(&a) = s.list(l).first() {
+                    out.extend(fields(w, e, &e.eval(At { file: at.file, id: a }, &None)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn merge(into: &mut Vec<String>, from: &[String]) {
@@ -1283,7 +1325,7 @@ impl Finder<'_> {
             let base = self.option_base(e, options.as_ref()).unwrap_or_else(|| base.clone());
             let mut body = Vec::new();
             if at_options > next {
-                body = arg(next).map(|b| self.fields(e, &b)).unwrap_or_default();
+                body = arg(next).map(|b| fields(self.w, e, &b)).unwrap_or_default();
             }
             if let Some(o) = &options {
                 merge(&mut body, &self.body(e, o));
@@ -1590,7 +1632,7 @@ impl Finder<'_> {
             let Val::Object(o) = o else { continue };
             for key in [k.body, k.data, k.json] {
                 if has(o, key) {
-                    merge(&mut out, &self.fields(e, &e.lookup(o, key)));
+                    merge(&mut out, &fields(self.w, e, &e.lookup(o, key)));
                 }
             }
         }
@@ -1604,52 +1646,13 @@ impl Finder<'_> {
             let Val::Object(o) = o else { continue };
             for key in [k.params, k.query, k.search] {
                 if has(o, key) {
-                    merge(&mut out, &self.fields(e, &e.lookup(o, key)));
+                    merge(&mut out, &fields(self.w, e, &e.lookup(o, key)));
                 }
             }
         }
         out
     }
 
-    /// The names an object gives.
-    fn fields(&self, e: &Eval, v: &[Val]) -> Vec<String> {
-        let mut out = Vec::new();
-        for v in v {
-            match v {
-                Val::Object(o) => {
-                    for entry in &o.entries {
-                        match entry {
-                            Entry::Member(k, ..) | Entry::Known(k, _) | Entry::Getter(k, ..) => {
-                                let n = self.w.str(*k);
-                                if shape::name(n) {
-                                    out.push(n.to_owned());
-                                }
-                            }
-                            Entry::Spread(v) => out.extend(self.fields(e, v)),
-                            Entry::Anything => {}
-                        }
-                    }
-                }
-                // JSON.stringify(object), new URLSearchParams(object)
-                Val::Result(at) => {
-                    let s = self.w.script(*at);
-                    let (Node::Call(c, l) | Node::New(c, l)) = s.node(at.id) else { continue };
-                    let writes = match s.node(c) {
-                        Node::Member(_, n) => n == self.w.k.stringify,
-                        Node::Global(n) => self.w.str(n) == "URLSearchParams",
-                        _ => false,
-                    };
-                    if writes && let Some(&a) = s.list(l).first() {
-                        out.extend(self.fields(e, &e.eval(At { file: at.file, id: a }, &None)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
 }
 
 impl Request {
