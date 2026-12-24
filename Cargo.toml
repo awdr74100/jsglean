@@ -1,0 +1,19 @@
+[package]
+name = "jsglean"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+description = "Finds the API routes a web app's JavaScript calls"
+publish = false
+
+[dependencies]
+oxc_allocator = "0.164.0"
+oxc_ast = "0.164.0"
+oxc_parser = "0.164.0"
+oxc_semantic = "0.164.0"
+oxc_span = "0.164.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
