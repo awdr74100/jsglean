@@ -104,6 +104,17 @@ pub struct Prop {
     pub kind: PropKind,
 }
 
+/// A condition code runs under, within another.
+#[derive(Clone, Copy, Debug)]
+pub struct Guard {
+    /// What is tested; `TOP` where that says nothing: a loop, a `catch`.
+    pub test: Id,
+    /// What it has to be.
+    pub holds: bool,
+    /// The condition around this one, or `TOP`.
+    pub outer: Id,
+}
+
 /// A value given to a name or a member.
 #[derive(Clone, Copy, Debug)]
 pub struct Write {
@@ -111,8 +122,8 @@ pub struct Write {
     /// The function it is written in.
     pub func: Id,
     pub pos: u32,
-    /// Written under a condition or in a loop.
-    pub maybe: bool,
+    /// The condition it is written under; `TOP` where there is none.
+    pub guard: Id,
 }
 
 /// `object.key = value`.
@@ -225,6 +236,7 @@ pub struct Script {
     /// Names at the top of a script that is no module, visible to others.
     pub globals: Vec<(Atom, Id)>,
     pub is_module: bool,
+    pub guards: Vec<Guard>,
 }
 
 impl Script {

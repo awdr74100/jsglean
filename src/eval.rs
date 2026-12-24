@@ -39,6 +39,8 @@ pub enum Part {
     Origin,
     Host,
     Protocol,
+    /// The path of the page.
+    Page,
     /// The address an interceptor is given.
     Hole,
 }
@@ -153,6 +155,8 @@ pub struct Override {
     pub bases: Vec<At>,
     /// What an interceptor puts in front of every address.
     pub prefix: Option<Text>,
+    /// Its base is set under a condition.
+    pub unsure: bool,
     /// Its requests are rewritten in a way that is not read.
     pub lost: bool,
 }
@@ -175,6 +179,8 @@ pub struct Eval<'w> {
     pub overrides: Option<&'w FxHashMap<Identity, Override>>,
     /// Members of a class's instances written from outside it.
     pub changed: Option<&'w FxHashSet<(At, Atom)>>,
+    /// Members of objects written where the object goes by another name.
+    pub rewritten: Option<&'w FxHashSet<(At, Option<Atom>)>>,
     /// The classes that extend each class.
     pub below: Option<&'w FxHashMap<At, Vec<At>>>,
     memo: RefCell<FxHashMap<At, (Vals, Opens)>>,
@@ -183,6 +189,9 @@ pub struct Eval<'w> {
     local: RefCell<FxHashMap<(At, *const Frame, u32), (Vals, Opens, Env)>>,
     /// How often evaluation was cut short: what was then found is not kept.
     cuts: Cell<u32>,
+    /// Every call bound in the search under way, for what was made before one
+    /// of them was.
+    pub bound: RefCell<Env>,
     busy: RefCell<FxHashSet<(At, *const Frame, u32)>>,
     /// Names being worked out write by write, and what they hold so far.
     folding: RefCell<Vec<(At, Vals)>>,
@@ -229,9 +238,11 @@ impl<'w> Eval<'w> {
             overrides: None,
             changed: None,
             below: None,
+            rewritten: None,
             memo: RefCell::default(),
             local: RefCell::default(),
             cuts: Cell::new(0),
+            bound: RefCell::new(None),
             busy: RefCell::default(),
             folding: RefCell::default(),
             fold: Cell::new(0),
@@ -376,6 +387,12 @@ impl<'w> Eval<'w> {
                     [Val::Undef | Val::Null] => Some(None),
                     _ => None,
                 };
+                // x == null, where x is something
+                let set = |v: &Vals| !v.is_empty() && v.iter().all(|v| self.truth(v) == Some(true));
+                let unset = |v: &Vals| matches!(v[..], [Val::Undef | Val::Null]);
+                if set(&a) && unset(&b) || unset(&a) && set(&b) {
+                    return one(Val::Bool(false));
+                }
                 one(match (known(&a), known(&b)) {
                     (Some(a), Some(b)) => Val::Bool(a == b),
                     _ => Val::Unknown,
@@ -580,13 +597,21 @@ impl<'w> Eval<'w> {
             Val::Str(t) => {
                 if t.iter().any(|p| matches!(p, Part::Lit(a) if !matches!(self.w.str(*a), "" | "0"))) {
                     Some(true)
+                } else if t.iter().any(|p| matches!(p, Part::Origin | Part::Host | Part::Protocol | Part::Page)) {
+                    Some(true)
                 } else if t.iter().any(|p| !matches!(p, Part::Lit(_))) {
                     None
                 } else {
                     Some(false)
                 }
             }
-            Val::Unknown | Val::Open(_) | Val::Extern(_) | Val::Result(_) | Val::Unreadable => None,
+            // what every browser has
+            Val::Extern(n) => matches!(
+                self.w.str(*n),
+                "window" | "self" | "globalThis" | "document" | "location" | "navigator" | "fetch" | "XMLHttpRequest"
+            )
+            .then_some(true),
+            Val::Unknown | Val::Open(_) | Val::Result(_) | Val::Unreadable => None,
             _ => Some(true),
         }
     }
@@ -631,18 +656,20 @@ impl<'w> Eval<'w> {
                 }
                 writes.sort_by_key(|w| w.pos);
                 let mut v = self.eval(at(writes[0]), env);
+                let mut past = vec![(writes[0].pos, v.clone())];
                 for w in &writes[1..] {
-                    self.folding.borrow_mut().push((id, v.clone()));
-                    self.folds.set(self.folds.get() + 1);
-                    let fold = self.fold.replace(self.folds.get());
-                    let next = self.eval(at(w), env);
-                    self.fold.set(fold);
-                    self.folding.borrow_mut().pop();
-                    if w.maybe {
+                    let runs = self.runs(id.file, w, env, Some((id, &past)));
+                    let next = if runs == Some(false) {
+                        Vals::new()
+                    } else {
+                        self.holding(id, &v, || self.eval(at(w), env))
+                    };
+                    if runs != Some(true) {
                         next.into_iter().for_each(|n| add(&mut v, n));
                     } else {
                         v = next;
                     }
+                    past.push((w.pos, v.clone()));
                 }
                 v
             }
@@ -658,6 +685,10 @@ impl<'w> Eval<'w> {
                         if same && w.write.pos >= pos {
                             continue;
                         }
+                        let runs = if same { self.runs(id.file, &w.write, env, None) } else { None };
+                        if runs == Some(false) {
+                            continue;
+                        }
                         changed = true;
                         let value = at(&w.write);
                         entries.push(match (w.key, s.node(w.write.value)) {
@@ -666,7 +697,7 @@ impl<'w> Eval<'w> {
                                 Entry::Spread(self.eval(At { file: id.file, id: v }, env))
                             }
                             (None, _) => Entry::Anything,
-                            (Some(k), _) => Entry::Member(k, value, env.clone(), w.write.maybe),
+                            (Some(k), _) => Entry::Member(k, value, env.clone(), runs != Some(true)),
                         });
                     }
                     if changed && entries.len() < 5000 {
@@ -676,6 +707,56 @@ impl<'w> Eval<'w> {
             }
         }
         v
+    }
+
+    /// Evaluates with a name holding a value.
+    fn holding<T>(&self, id: At, v: &Vals, f: impl FnOnce() -> T) -> T {
+        self.folding.borrow_mut().push((id, v.clone()));
+        self.folds.set(self.folds.get() + 1);
+        let fold = self.fold.replace(self.folds.get());
+        let r = f();
+        self.fold.set(fold);
+        self.folding.borrow_mut().pop();
+        r
+    }
+
+    /// Whether a write takes place, by the condition it is under.
+    /// `past` is what the name written held after each write before this one:
+    /// a condition is read as things were when it was tested.
+    fn runs(&self, file: u32, w: &Write, env: &Env, past: Option<(At, &[(u32, Vals)])>) -> Option<bool> {
+        let mut sure = true;
+        let mut guard = w.guard;
+        while guard != TOP {
+            let g = self.w.scripts[file as usize].guards[guard as usize];
+            guard = g.outer;
+            let holds = if g.test == TOP {
+                None
+            } else {
+                let mut told = SmallVec::<[Option<bool>; 2]>::new();
+                let test = At { file, id: g.test };
+                let pos = self.w.script(test).pos[g.test as usize];
+                let then = past.and_then(|(id, p)| {
+                    p.iter().rev().find(|(at, _)| *at < pos).or(p.first()).map(|(_, v)| (id, v))
+                });
+                let tested = match then {
+                    Some((id, v)) => self.holding(id, v, || self.eval(test, env)),
+                    None => self.eval(test, env),
+                };
+                for v in tested {
+                    told.push(self.truth(&v).map(|t| t == g.holds));
+                }
+                match told[..] {
+                    [first, ref rest @ ..] if rest.iter().all(|t| *t == first) => first,
+                    _ => None,
+                }
+            };
+            match holds {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => sure = false,
+            }
+        }
+        sure.then_some(true)
     }
 
     /// `f.key`, where the scripts gave `f` that member and it is no object.
@@ -809,7 +890,8 @@ impl<'w> Eval<'w> {
                     one(Val::Unknown)
                 }
             }
-            Val::Unset | Val::Undef | Val::Null => one(Val::Unknown),
+            Val::Str(t) if key == k.origin => one(Val::Str(self.origin(t))),
+            Val::Str(t) if key == k.href => one(Val::Str(t.clone())),
             _ => one(Val::Unknown),
         }
     }
@@ -857,6 +939,7 @@ impl<'w> Eval<'w> {
             ("document", "location") => return one(Val::Extern(key)),
             ("location", "origin") => return one(Val::Str(smallvec![Part::Origin])),
             ("location", "host" | "hostname") => return one(Val::Str(smallvec![Part::Host])),
+            ("location", "pathname") => return one(Val::Str(smallvec![Part::Page])),
             ("location", "protocol") => return one(Val::Str(smallvec![Part::Protocol])),
             ("process.env" | "import.meta.env", _) => return one(Val::Unset),
             // what is neither code nor a client
@@ -877,6 +960,9 @@ impl<'w> Eval<'w> {
 
     /// `o.key`: the last entry that sets it.
     pub fn lookup(&self, o: &Object, key: Atom) -> Vals {
+        if self.rewritten.is_some_and(|r| r.contains(&(o.site, Some(key))) || r.contains(&(o.site, None))) {
+            return one(Val::Unknown);
+        }
         let mut out = Vals::new();
         for e in o.entries.iter().rev() {
             match e {
@@ -961,8 +1047,20 @@ impl<'w> Eval<'w> {
                 if matches!(s.node(c), Node::Member(m, b)
                     if b == self.w.k.bind && matches!(s.node(m), Node::Member(_, n) if n == key)))
         };
-        let writes: SmallVec<[&Write; 2]> =
-            c.fields.iter().filter(|(n, w)| *n == Some(key) && !bound(w)).map(|(_, w)| w).collect();
+        // a setter nothing sets
+        let idle = |w: &Write| {
+            c.members.iter().any(|m| {
+                m.kind == PropKind::Setter
+                    && matches!(s.node(m.value), Node::Fn(f) if f == w.func)
+                    && !self.w.assigned.contains(&m.key)
+            })
+        };
+        let writes: SmallVec<[&Write; 2]> = c
+            .fields
+            .iter()
+            .filter(|(n, w)| *n == Some(key) && !bound(w) && !idle(w))
+            .map(|(_, w)| w)
+            .collect();
         let empty = |w: &Write| matches!(s.node(w.value), Node::Undef | Node::Null);
         let set: SmallVec<[&Write; 2]> = writes.iter().copied().filter(|w| !empty(w)).collect();
         match set[..] {
@@ -976,7 +1074,7 @@ impl<'w> Eval<'w> {
                     Some(old) if !in_ctor && !old.iter().all(|v| matches!(v, Val::Undef | Val::Null)) => {
                         Some(one(Val::Unknown))
                     }
-                    Some(mut old) if w.maybe => {
+                    Some(mut old) if w.guard != TOP => {
                         v.into_iter().for_each(|v| add(&mut old, v));
                         Some(old)
                     }
@@ -987,7 +1085,7 @@ impl<'w> Eval<'w> {
                 if set.iter().all(|w| Some(w.func) == c.ctor) {
                     let mut out = found.unwrap_or_default();
                     for w in set {
-                        if !w.maybe {
+                        if w.guard == TOP {
                             out.clear();
                         }
                         self.eval(here(w.value), env).into_iter().for_each(|v| add(&mut out, v));
@@ -1083,6 +1181,16 @@ impl<'w> Eval<'w> {
         let mut e = env;
         while let Some(fr) = e {
             if fr.func == f {
+                return self.argument(&fr.args, i);
+            }
+            e = &fr.up;
+        }
+        let bound = self.bound.borrow().clone();
+        let mut e = &bound;
+        while let Some(fr) = e {
+            if fr.func == f {
+                // true of this search only: not to be remembered
+                self.cuts.set(self.cuts.get() + 1);
                 return self.argument(&fr.args, i);
             }
             e = &fr.up;
@@ -1478,14 +1586,24 @@ impl<'w> Eval<'w> {
                         Some([Val::Str(p)]) => whole(p).map(str::to_owned),
                         _ => None,
                     };
-                    return Some(one(match (whole(t), of) {
-                        (Some(t), Some(p)) => Val::Bool(match method {
-                            "startsWith" => t.starts_with(&p),
-                            "endsWith" => t.ends_with(&p),
-                            _ => t.contains(&p),
-                        }),
-                        _ => Val::Unknown,
-                    }));
+                    let Some(p) = of else { return Some(one(Val::Unknown)) };
+                    // the end that is asked about is enough
+                    let end = |part: Option<&Part>, is: fn(&str, &str) -> bool| match part {
+                        _ if p.is_empty() => Some(true),
+                        None => Some(false),
+                        Some(Part::Lit(a)) => {
+                            let a = self.w.str(*a);
+                            (is(a, &p) || a.len() >= p.len() || t.len() == 1).then(|| is(a, &p))
+                        }
+                        Some(Part::Origin) if p == "/" => Some(false),
+                        _ => None,
+                    };
+                    let told = match method {
+                        "startsWith" => end(t.first(), |a, p| a.starts_with(p)),
+                        "endsWith" => end(t.last(), |a, p| a.ends_with(p)),
+                        _ => whole(t).map(|t| t.contains(&p)),
+                    };
+                    return Some(one(told.map_or(Val::Unknown, Val::Bool)));
                 }
                 if matches!(method, "substring" | "slice" | "substr")
                     && let [from] = *list
@@ -1693,6 +1811,27 @@ impl<'w> Eval<'w> {
         None
     }
 
+    /// The instance `new C(other.base, …)` gives a member of: what it makes is
+    /// a copy, which says nothing the other does not.
+    pub fn copied(&self, at: At, class: At) -> Option<At> {
+        let s = self.w.script(at);
+        let Node::New(_, args) = s.node(at.id) else { return None };
+        let made = self.w.script(class);
+        let c = &made.classes[class.id as usize];
+        let ctor = c.ctor?;
+        let params = &made.funcs[ctor as usize].param_syms;
+        s.list(args).iter().zip(params).find_map(|(&arg, &sym)| {
+            let Node::Member(o, read) = s.node(arg) else { return None };
+            let same = sym != TOP
+                && c.fields.iter().any(|(key, w)| {
+                    *key == Some(read)
+                        && w.func == ctor
+                        && matches!(made.node(w.value), Node::Ref(r) if r == sym)
+                });
+            same.then_some(At { file: at.file, id: o })
+        })
+    }
+
     fn construct(&self, at: At, callee: At, args: List, env: &Env) -> Vals {
         let list = self.w.script(at).list(args);
         let mut out = Vals::new();
@@ -1724,6 +1863,12 @@ impl<'w> Eval<'w> {
                 _ => None,
             };
             match class {
+                Some((class, _)) if let Some(from) = self.copied(at, class) => {
+                    match self.eval(from, env).into_iter().find(|v| matches!(v, Val::Instance(i) if i.class == class)) {
+                        Some(v) => add(&mut out, v),
+                        None => add(&mut out, Val::This(class, env.clone())),
+                    }
+                }
                 Some((class, cenv)) => add(&mut out, self.instance(at, class, &cenv, env)),
                 None => match self.client(at, list, env, &[], false) {
                     Some(c) if !matches!(c, Val::Unreadable) => add(&mut out, c),

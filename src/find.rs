@@ -137,14 +137,16 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         .iter()
         .enumerate()
         .flat_map(|(f, s)| s.sites.iter().map(move |x| (At { file: f as u32, id: x.node }, x.func)))
+        .filter(|&(at, f)| !w.idle(at.file, f))
         .collect();
     let overrides = overrides(w, &sites);
-    let changed = changed(w);
+    let changes = changes(w);
     let below = below(w);
     let eval = || {
         let mut e = Eval::new(w);
         e.overrides = Some(&overrides);
-        e.changed = Some(&changed);
+        e.changed = Some(&changes.classes);
+        e.rewritten = Some(&changes.objects);
         e.below = Some(&below);
         e
     };
@@ -352,6 +354,9 @@ fn callees(e: &Eval, at: At, out: &mut Vec<(At, At, bool)>) {
         Node::New(..) => {
             for v in e.eval(at, &None) {
                 let Val::Instance(i) = v else { continue };
+                if e.copied(at, i.class).is_some() {
+                    continue;
+                }
                 let mut env = &i.env;
                 while let Some(f) = env {
                     if f.this.is_none() && matches!(f.args, Args::Site { .. }) {
@@ -449,17 +454,27 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
     for (file, s) in w.scripts.iter().enumerate() {
         let at = |id| At { file: file as u32, id };
         for m in &s.member_writes {
-            if m.key != Some(k.base_url) {
-                continue;
-            }
             let Node::Member(o, d) = s.node(m.object) else { continue };
             if d != k.defaults {
                 continue;
             }
             e.restart(STEPS);
+            let base = match (m.key, s.node(m.write.value)) {
+                (Some(key), _) if key == k.base_url => Some(at(m.write.value)),
+                // Object.assign(client.defaults, {baseURL})
+                (None, Node::Spread(v)) => e.eval(at(v), &None).iter().find_map(|v| match v {
+                    Val::Object(o) => o.entries.iter().find_map(|e| match e {
+                        Entry::Member(key, at, ..) if *key == k.base_url => Some(*at),
+                        _ => None,
+                    }),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let Some(base) = base else { continue };
             for v in e.eval(at(o), &None) {
                 if let Some(id) = e.identity(&v) {
-                    out.entry(id).or_default().bases.push(at(m.write.value));
+                    out.entry(id).or_default().bases.push(base);
                 }
             }
         }
@@ -485,20 +500,36 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
         for f in e.eval(here(f), &None) {
             let Val::Func(f, _) = f else { continue };
             let fs = w.script(f);
-            let Some(&param) = w.func(f).param_syms.first() else { continue };
+            if w.func(f).params == 0 {
+                continue;
+            }
             let mut rewritten = None;
-            for &i in fs.written.get(&param).into_iter().flatten() {
-                let m = &fs.member_writes[i as usize];
-                let value = At { file: f.file, id: m.write.value };
-                match m.key {
-                    Some(key) if key == k.base_url => base = Some(value),
-                    Some(key) if key == k.url => rewritten = Some(value),
+            let request = e.frame(f, Args::Given(vec![smallvec![Val::Request]]), None, None);
+            for m in fs.member_writes.iter().filter(|m| m.write.func == f.id) {
+                let here = |id| At { file: f.file, id };
+                if !e.eval(here(m.object), &request).iter().any(|v| matches!(v, Val::Request)) {
+                    continue;
+                }
+                match (m.key, fs.node(m.write.value)) {
+                    (Some(key), _) if key == k.base_url => base = Some((here(m.write.value), m.write.guard != TOP)),
+                    (Some(key), _) if key == k.url => rewritten = Some(here(m.write.value)),
+                    (None, Node::Spread(v)) => {
+                        for v in e.eval(here(v), &request) {
+                            let Val::Object(o) = v else { continue };
+                            for entry in &o.entries {
+                                if let Entry::Member(key, at, ..) = entry
+                                    && *key == k.base_url
+                                {
+                                    base = Some((*at, m.write.guard != TOP));
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
             if let Some(url) = rewritten {
-                let env = e.frame(f, Args::Given(vec![smallvec![Val::Request]]), None, None);
-                match &e.eval(url, &env)[..] {
+                match &e.eval(url, &request)[..] {
                     [Val::Str(t)] => match t.split_last() {
                         Some((Part::Hole, [])) => {}
                         Some((Part::Hole, rest)) if !rest.contains(&Part::Hole) => {
@@ -513,7 +544,7 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
                 if let Node::Object(l) = fs.node(r) {
                     for p in fs.entries(l) {
                         if p.key == k.base_url && p.kind == PropKind::Value {
-                            base = Some(At { file: f.file, id: p.value });
+                            base = Some((At { file: f.file, id: p.value }, false));
                         } else if p.key == k.url && p.kind == PropKind::Value {
                             lost = true;
                         }
@@ -527,7 +558,10 @@ fn overrides(w: &World, sites: &[(At, Id)]) -> FxHashMap<Identity, Override> {
         for v in e.eval(here(o), &None) {
             if let Some(id) = e.identity(&v) {
                 let o = out.entry(id).or_default();
-                o.bases.extend(base);
+                if let Some((b, maybe)) = base {
+                    o.bases.push(b);
+                    o.unsure |= maybe;
+                }
                 o.lost |= lost;
                 if prefix.is_some() {
                     o.prefix.clone_from(&prefix);
@@ -575,27 +609,89 @@ fn evidence(w: &World) -> FxHashSet<Identity> {
     out
 }
 
-/// Members of a class's instances written from outside the class.
-fn changed(w: &World) -> FxHashSet<(At, Atom)> {
-    let e = Eval::new(w);
-    let mut out = FxHashSet::default();
-    for (file, s) in w.scripts.iter().enumerate() {
-        for m in &s.member_writes {
-            let Some(key) = m.key else { continue };
-            if !matches!(s.node(m.object), Node::Ref(_) | Node::Member(..)) {
-                continue;
-            }
-            e.restart(FEW);
-            for v in e.eval(At { file: file as u32, id: m.object }, &None) {
-                match v {
-                    Val::Instance(i) => out.insert((i.class, key)),
-                    Val::This(c, _) => out.insert((c, key)),
-                    _ => false,
+/// Members written where their owner is not made: of a class's instances from
+/// outside the class, and of objects by another name.
+#[derive(Default)]
+struct Changes {
+    classes: FxHashSet<(At, Atom)>,
+    objects: FxHashSet<(At, Option<Atom>)>,
+}
+
+fn changes(w: &World) -> Changes {
+    let mut out = Changes::default();
+    let found: Vec<(Owned, SmallVec<[Option<Atom>; 1]>)> = w
+        .scripts
+        .par_iter()
+        .enumerate()
+        .map(|(file, s)| {
+            let e = Eval::new(w);
+            let at = |id| At { file: file as u32, id };
+            let mut out = Vec::new();
+            for m in &s.member_writes {
+                let made = match s.node(m.object) {
+                    Node::Ref(sym) => match s.symbols[sym as usize].writes[..] {
+                        // by the name it was made under: read with that name
+                        [v] if v.func == m.write.func && matches!(s.node(v.value), Node::Object(_)) => continue,
+                        _ => m.object,
+                    },
+                    Node::Member(..) | Node::This(_) => m.object,
+                    _ => continue,
                 };
+                e.restart(FEW);
+                let owners = e.eval(at(made), &None);
+                if !owners.iter().any(|v| matches!(v, Val::Instance(_) | Val::This(..) | Val::Object(_))) {
+                    continue;
+                }
+                let mut keys: SmallVec<[Option<Atom>; 1]> = SmallVec::new();
+                match (m.key, s.node(m.write.value)) {
+                    (Some(k), _) => keys.push(Some(k)),
+                    (None, Node::Spread(v)) => {
+                        for v in e.eval(at(v), &None) {
+                            if let Val::Object(o) = v {
+                                keys.extend(o.entries.iter().filter_map(|e| match e {
+                                    Entry::Member(k, ..) | Entry::Known(k, _) | Entry::Getter(k, ..) => Some(Some(*k)),
+                                    _ => None,
+                                }));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                out.extend(owners.into_iter().map(|v| (v, keys.clone())));
+            }
+            // evaluators' values do not leave their thread: only sites do
+            out.into_iter()
+                .filter_map(|(v, keys)| {
+                    let v = match v {
+                        Val::Instance(i) => Owned::Class(i.class),
+                        Val::This(c, _) => Owned::Class(c),
+                        Val::Object(o) => Owned::Object(o.site),
+                        _ => return None,
+                    };
+                    Some((v, keys))
+                })
+                .collect::<Vec<_>>()
+        })
+        .flatten_iter()
+        .collect();
+    for (owner, keys) in found {
+        for key in keys {
+            match owner {
+                Owned::Class(c) => out.classes.extend(key.map(|k| (c, k))),
+                Owned::Object(o) => {
+                    out.objects.insert((o, key));
+                }
             }
         }
     }
     out
+}
+
+/// What a member was written to.
+#[derive(Clone, Copy)]
+enum Owned {
+    Class(At),
+    Object(At),
 }
 
 /// Addresses an interceptor makes of every request: Angular's
@@ -681,7 +777,10 @@ impl Finder<'_> {
         let opens = std::mem::take(&mut *e.opens.borrow_mut());
         let open = opens
             .iter()
-            .find(|f| self.callers.contains_key(f) && !binds.iter().any(|b| b.func == **f))
+            .filter(|f| self.callers.contains_key(f) && !binds.iter().any(|b| b.func == **f))
+            // a call says which instance it is made on: what instances are made
+            // with is asked only where no call tells
+            .min_by_key(|f| self.callers[f].iter().any(|c| c.1))
             .copied();
         if let Some(f) = open
             && binds.len() < WRAPS
@@ -703,7 +802,9 @@ impl Finder<'_> {
                 self.expand(e, sink, opaque, binds, limit, ways, out, used);
                 binds.pop();
             }
-            if whole || !good {
+            // nor is it one while what a client was made with is not known
+            let made = || opens.iter().any(|f| self.callers.get(f).is_some_and(|c| c.iter().any(|c| c.1)));
+            if whole || !good || !out.is_empty() && made() {
                 return;
             }
         }
@@ -727,7 +828,21 @@ impl Finder<'_> {
                 }
             }
             let at = binds.last().map_or(sink, |b| b.call);
-            for m in r.methods {
+            let mut methods = r.methods;
+            if methods[..] == [None] {
+                // request({path, method}) that sends in a way not read
+                let told = (0..binds.len()).rev().find_map(|i| {
+                    let env = environment(e, &binds[i + 1..]);
+                    (0..3).find_map(|n| match &e.given(binds[i].call, n, &env)?[..] {
+                        [Val::Object(o)] if has(o, self.w.k.method) => {
+                            e.lookup(o, self.w.k.method).iter().find_map(|v| self.method_of(v))
+                        }
+                        _ => None,
+                    })
+                });
+                methods = smallvec![told];
+            }
+            for m in methods {
                 if shape.partial && m.is_none() {
                     continue;
                 }
@@ -747,6 +862,7 @@ impl Finder<'_> {
             }
             match o.bases[..] {
                 [] => o.prefix.clone().map(|t| Some(Base::Known(t))),
+                [_] if o.unsure => Some(Some(Base::Unknown)),
                 [b] => Some(Some(match &e.eval(b, &None)[..] {
                     [Val::Str(t)] => Base::Known(t.clone()),
                     _ => Base::Unknown,
@@ -796,6 +912,8 @@ impl Finder<'_> {
                 None if has(o, k.get) => None,
                 None => Some(Base::None),
             },
+            // handed in by a call that says no more
+            Val::Open(f) if self.callers.contains_key(f) => Some(Base::Unknown),
             _ => match &self.rewrites[..] {
                 [t] if this => {
                     let known = matches!(t.last(), Some(Part::Hole));
@@ -805,6 +923,7 @@ impl Finder<'_> {
                     }
                     Some(Base::None)
                 }
+                [_, ..] => Some(Base::Unknown),
                 _ => Some(Base::None),
             },
         }
@@ -1167,7 +1286,7 @@ impl Finder<'_> {
                     let url = [k.url, k.path].into_iter().find(|&u| has(&o, u) && (u == k.url || method.is_some()));
                     let Some(url) = url else { continue };
                     let lower = name.to_ascii_lowercase();
-                    let named = ["request", "ajax", "axios", "fetch", "http", "upload", "download", "socket"]
+                    let named = ["request", "ajax", "axios", "fetch", "http", "upload", "download", "socket", "send"]
                         .iter()
                         .any(|n| lower.contains(n))
                         && !lower.contains("setup");
@@ -1281,7 +1400,7 @@ impl Finder<'_> {
                 let base = match over {
                     Some(o) if o.lost => continue,
                     Some(o) if !o.bases.is_empty() => match &e.eval(o.bases[0], &None)[..] {
-                        [Val::Str(t)] if o.bases.len() == 1 => Base::Known(t.clone()),
+                        [Val::Str(t)] if o.bases.len() == 1 && !o.unsure => Base::Known(t.clone()),
                         _ => Base::Unknown,
                     },
                     _ => Base::None,
@@ -1339,7 +1458,10 @@ impl Finder<'_> {
         // two pieces known, or it is what the code writes anyway
         let mut known = literal::strings(t);
         known.next()?;
-        known.next()?;
+        let word = |a: Atom| self.w.str(a).bytes().filter(u8::is_ascii_alphabetic).count() > 1;
+        if !known.any(word) {
+            return None;
+        }
         let shape = shape::route(self.w, t)?;
         let tail = shape.path.rsplit("://").next()?.split('/').filter(|s| !s.is_empty()).count();
         (tail > 1).then(|| Found { shape, method: None, at, body: Vec::new(), from: t.clone() })
@@ -1443,7 +1565,10 @@ impl Request {
 /// The environment of calls, each within the next.
 fn environment(e: &Eval, binds: &[Bind]) -> Env {
     let mut env: Env = None;
+    e.bound.replace(None);
     for b in binds.iter().rev() {
+        let bound = stack(&env, &e.bound.borrow());
+        e.bound.replace(bound);
         if b.is_new {
             for v in e.eval(b.call, &env) {
                 if let Val::Instance(i) = v {
@@ -1476,6 +1601,8 @@ fn environment(e: &Eval, binds: &[Bind]) -> Env {
         let args = Args::Site { call: b.call, env: env.clone(), skip };
         env = e.frame(b.func, args, this, stack(&fenv, &env));
     }
+    let bound = stack(&env, &e.bound.borrow());
+    e.bound.replace(bound);
     env
 }
 

@@ -71,6 +71,10 @@ pub struct World {
     pub forwards: FxHashMap<At, At>,
     /// Functions written into `list.map(…)` and its like, and the list.
     pub iterated: FxHashMap<At, At>,
+    /// Names of members the scripts give a value.
+    pub assigned: FxHashSet<Atom>,
+    /// Getters nothing reads.
+    unread: FxHashSet<At>,
 }
 
 impl World {
@@ -89,6 +93,8 @@ impl World {
             globals: FxHashMap::default(),
             forwards: FxHashMap::default(),
             iterated: FxHashMap::default(),
+            assigned: FxHashSet::default(),
+            unread: FxHashSet::default(),
         };
         for (i, s) in w.scripts.iter().enumerate() {
             for &(name, sym) in &s.globals {
@@ -98,6 +104,22 @@ impl World {
                 let at = At { file: i as u32, id: sym };
                 w.globals.entry(name).and_modify(|e| *e = None).or_insert(Some(at));
             }
+        }
+        for s in &w.scripts {
+            w.assigned.extend(s.member_writes.iter().filter_map(|m| m.key));
+            w.assigned.extend(s.classes.iter().flat_map(|c| c.fields.iter().filter_map(|f| f.0)));
+        }
+        let read: FxHashSet<Atom> = w
+            .scripts
+            .par_iter()
+            .map(|s| s.nodes.iter().filter_map(|n| if let Node::Member(_, k) = n { Some(*k) } else { None }).collect())
+            .reduce(FxHashSet::default, |a, b| if a.len() < b.len() { &b | &a } else { &a | &b });
+        for (file, s) in w.scripts.iter().enumerate() {
+            let getters = s.classes.iter().flat_map(|c| &c.members).filter(|m| m.kind == PropKind::Getter);
+            w.unread.extend(getters.filter(|m| !read.contains(&m.key)).filter_map(|m| match s.node(m.value) {
+                Node::Fn(id) => Some(At { file: file as u32, id }),
+                _ => None,
+            }));
         }
         w.tables();
         w.exports();
@@ -116,6 +138,17 @@ impl World {
     }
 
     /// The script something is in.
+    /// Whether a function runs only for a getter nothing reads.
+    pub fn idle(&self, file: u32, mut func: Id) -> bool {
+        while func != TOP {
+            if self.unread.contains(&At { file, id: func }) {
+                return true;
+            }
+            func = self.scripts[file as usize].funcs[func as usize].parent;
+        }
+        false
+    }
+
     pub fn script(&self, at: At) -> &Script {
         &self.scripts[at.file as usize]
     }

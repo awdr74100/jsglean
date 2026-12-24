@@ -69,6 +69,18 @@ pub fn join(w: &World, base: &Base, t: &Text) -> Option<Text> {
 /// The route an address is, if it is one.
 pub fn route(w: &World, t: &Text) -> Option<Shape> {
     let mut s = String::new();
+    // the page's own address, and what is added to it
+    let t = match t.iter().rposition(|p| matches!(p, Part::Page)) {
+        Some(i) if t[..i].iter().all(|p| matches!(p, Part::Origin | Part::Protocol | Part::Host) || matches!(p, Part::Lit(a) if w.str(*a) == "//")) => {
+            let rest = &t[i + 1..];
+            match rest.first() {
+                Some(Part::Lit(a)) if w.str(*a) == "/" => &rest[1..],
+                _ => rest,
+            }
+        }
+        Some(_) => return None,
+        None => &t[..],
+    };
     for (i, p) in t.iter().enumerate() {
         match p {
             Part::Lit(a) => s.push_str(w.str(*a)),
@@ -79,7 +91,7 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
                 // the page's own host, whatever the scheme
                 s.clear();
             }
-            Part::Origin | Part::Host | Part::Protocol => return None,
+            Part::Origin | Part::Host | Part::Protocol | Part::Page => return None,
         }
         if s.len() > 2000 {
             return None;
@@ -89,7 +101,8 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
     // ./x of the page's own directory
     let s = s.strip_prefix('.').filter(|r| r.starts_with('/')).unwrap_or(s);
     let (s, _) = s.split_once('#').unwrap_or((s, ""));
-    let (path, query) = s.split_once('?').unwrap_or((s, ""));
+    // `path + (path.includes("?") ? "&" : "?") + query`
+    let (path, query) = s.split_once(['?', '&']).unwrap_or((s, ""));
     let mut names: Vec<String> = query
         .split('&')
         .filter_map(|p| p.split_once('=').map(|(n, _)| n))
@@ -138,8 +151,14 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
             }
         }
     }
-    let path = placeholders(path)?;
-    if !is_route(&path) {
+    if path.contains("://") || path.contains("//") {
+        return None;
+    }
+    // ../x, from the page
+    let known = path.trim_start_matches("../");
+    let up = &path[..path.len() - known.len()];
+    let path = placeholders(known)?;
+    if !is_route(&path) && !(!up.is_empty() && is_route(&format!("/{path}"))) {
         return None;
     }
     let mut out = String::with_capacity(path.len() + 24);
@@ -149,6 +168,7 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
     if partial && !path.starts_with('/') {
         out.push('/');
     }
+    out.push_str(up);
     out.push_str(&path);
     Some(Shape { path: out, partial, query: names })
 }

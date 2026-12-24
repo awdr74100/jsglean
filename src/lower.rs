@@ -29,7 +29,7 @@ pub fn lower(url: &str, source: &str, names: &Names) -> Option<Script> {
         scoping: &scoping,
         names,
         func: TOP,
-        maybe: 0,
+        guard: TOP,
         at: 0,
         out: Script {
             url: url.into(),
@@ -48,6 +48,7 @@ pub fn lower(url: &str, source: &str, names: &Names) -> Option<Script> {
             stars: Vec::new(),
             globals: Vec::new(),
             is_module: false,
+            guards: Vec::new(),
         },
     };
     l.statements(&program.body);
@@ -72,8 +73,8 @@ struct Lower<'s> {
     names: &'s Names,
     /// The function being read.
     func: Id,
-    /// How many conditions and loops of it surround what is read.
-    maybe: u32,
+    /// The condition what is read runs under.
+    guard: Id,
     at: u32,
     out: Script,
 }
@@ -100,14 +101,21 @@ impl Lower<'_> {
     }
 
     fn write(&self, value: Id) -> Write {
-        Write { value, func: self.func, pos: self.at, maybe: self.maybe > 0 }
+        Write { value, func: self.func, pos: self.at, guard: self.guard }
+    }
+
+    /// Reads what runs only if a condition is true, or false.
+    fn when<T>(&mut self, test: Id, holds: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.guard;
+        self.guard = self.out.guards.len() as Id;
+        self.out.guards.push(Guard { test, holds, outer });
+        let r = f(self);
+        self.guard = outer;
+        r
     }
 
     fn maybe<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.maybe += 1;
-        let r = f(self);
-        self.maybe -= 1;
-        r
+        self.when(TOP, true, f)
     }
 
     /// The function whose `this` is seen here.
@@ -135,13 +143,11 @@ impl Lower<'_> {
                 self.expr(&e.expression);
             }
             Statement::IfStatement(i) => {
-                self.expr(&i.test);
-                self.maybe(|l| {
-                    l.statement(&i.consequent);
-                    if let Some(a) = &i.alternate {
-                        l.statement(a);
-                    }
-                });
+                let test = self.expr(&i.test);
+                self.when(test, true, |l| l.statement(&i.consequent));
+                if let Some(a) = &i.alternate {
+                    self.when(test, false, |l| l.statement(a));
+                }
             }
             Statement::ReturnStatement(r) => {
                 if let Some(a) = &r.argument {
@@ -262,7 +268,7 @@ impl Lower<'_> {
         if let Some(name) = &f.id {
             let sym = name.symbol_id().index() as Id;
             // hoisted: written before anything else of its scope
-            let w = Write { value: id, func: self.func, pos: 0, maybe: false };
+            let w = Write { value: id, func: self.func, pos: 0, guard: TOP };
             self.declare(sym, &name.name);
             self.out.symbols[sym as usize].writes.push(w);
         }
@@ -675,12 +681,17 @@ impl Lower<'_> {
             }
             Expression::ConditionalExpression(c) => {
                 let t = self.expr(&c.test);
-                let (a, b) = self.maybe(|l| (l.expr(&c.consequent), l.expr(&c.alternate)));
+                let a = self.when(t, true, |l| l.expr(&c.consequent));
+                let b = self.when(t, false, |l| l.expr(&c.alternate));
                 Node::Cond(t, a, b)
             }
             Expression::LogicalExpression(b) => {
                 let l = self.expr(&b.left);
-                let r = self.maybe(|x| x.expr(&b.right));
+                let r = match b.operator {
+                    LogicalOperator::Or => self.when(l, false, |x| x.expr(&b.right)),
+                    LogicalOperator::And => self.when(l, true, |x| x.expr(&b.right)),
+                    LogicalOperator::Coalesce => self.maybe(|x| x.expr(&b.right)),
+                };
                 match b.operator {
                     LogicalOperator::Or => Node::Or(l, r),
                     LogicalOperator::And => Node::And(l, r),
@@ -821,6 +832,23 @@ impl Lower<'_> {
             parts.push(left);
             let ids: SmallVec<[Id; 8]> = parts.into_iter().rev().map(|e| self.expr(e)).collect();
             return Node::Concat(self.list(&ids));
+        }
+        // typeof x > "u", as compilers write `typeof x === "undefined"`
+        if let (Expression::UnaryExpression(u), Expression::StringLiteral(t)) = (&b.left, &b.right)
+            && u.operator == UnaryOperator::Typeof
+        {
+            use BinaryOperator as Op;
+            let undefined = match (b.operator, t.value.as_str().unwrap_or_default()) {
+                (Op::GreaterThan, "u") | (Op::StrictEquality | Op::Equality, "undefined") => Some(true),
+                (Op::LessThan, "u") | (Op::StrictInequality | Op::Inequality, "undefined") => Some(false),
+                _ => None,
+            };
+            if let Some(undefined) = undefined {
+                let l = self.expr(&u.argument);
+                let r = self.node(Node::Undef);
+                let e = Node::Equal(l, r);
+                return if undefined { e } else { Node::Not(self.node(e)) };
+            }
         }
         let l = self.expr(&b.left);
         let r = self.expr(&b.right);
@@ -973,7 +1001,7 @@ impl Lower<'_> {
             param_syms: SmallVec::new(),
             name: None,
         });
-        let saved = (id, std::mem::replace(&mut self.func, id), std::mem::take(&mut self.maybe));
+        let saved = (id, std::mem::replace(&mut self.func, id), std::mem::replace(&mut self.guard, TOP));
         for (i, p) in params.items.iter().enumerate() {
             self.at = p.span.start;
             let mut value = self.node(Node::Param(id, i as u32));
@@ -995,9 +1023,9 @@ impl Lower<'_> {
         saved
     }
 
-    fn leave(&mut self, (id, func, maybe): (Id, Id, u32)) -> Id {
+    fn leave(&mut self, (id, func, guard): (Id, Id, Id)) -> Id {
         self.func = func;
-        self.maybe = maybe;
+        self.guard = guard;
         self.node(Node::Fn(id))
     }
 
@@ -1066,13 +1094,13 @@ impl Lower<'_> {
                         name: None,
                     });
                     let func = std::mem::replace(&mut self.func, id);
-                    let maybe = std::mem::take(&mut self.maybe);
+                    let guard = std::mem::replace(&mut self.guard, TOP);
                     let value = match &p.value {
                         Some(e) => self.expr(e),
                         None => self.node(Node::Undef),
                     };
                     self.func = func;
-                    self.maybe = maybe;
+                    self.guard = guard;
                     if let Ok(key) = key {
                         self.out.classes[class as usize].members.push(ClassMember {
                             key,
