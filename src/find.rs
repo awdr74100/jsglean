@@ -773,6 +773,25 @@ fn changes(w: &World) -> Changes {
                 }
                 out.extend(owners.into_iter().map(|v| (v, keys.clone())));
             }
+            // `this` in a function handed on from a method: helpers that
+            // compilers write call it with the instance
+            for c in &s.classes {
+                let Some(ctor) = c.ctor.filter(|_| c.members.is_empty()) else { continue };
+                let f = &s.funcs[ctor as usize];
+                if f.name.is_some() || f.parent == TOP {
+                    continue;
+                }
+                let mut up = f.parent;
+                while up != TOP && s.funcs[up as usize].arrow {
+                    up = s.funcs[up as usize].parent;
+                }
+                if up != TOP
+                    && let Owner::Class(of) = s.funcs[up as usize].owner
+                {
+                    let keys = c.fields.iter().map(|(k, _)| *k).collect();
+                    out.push((Val::This(at(of), None), keys));
+                }
+            }
             // evaluators' values do not leave their thread: only sites do
             out.into_iter()
                 .filter_map(|(v, keys)| {
@@ -1134,7 +1153,10 @@ impl Finder<'_> {
                         continue;
                     }
                     let Some(base) = self.base(e, v, this) else { continue };
-                    let client = matches!(v, Val::Client(_))
+                    // globals keep the names their libraries give them
+                    let library = matches!(v, Val::Extern(n) if matches!(w.str(*n), "axios" | "$" | "jQuery"));
+                    let client = library
+                        || matches!(v, Val::Client(_))
                         || base != Base::None
                         || e.identity(v).is_some_and(|i| self.evidence.contains(&i));
                     self.sent(e, &mut out, verb, &base, client, list, at, env, name == k.request);
@@ -1241,9 +1263,14 @@ impl Finder<'_> {
         let body = options.as_ref().map(|o| self.body(e, o)).unwrap_or_default();
         for u in url {
             let (mut methods, mut body) = (methods.clone(), body.clone());
+            let made = match &u {
+                Val::Result(r) => Some(*r),
+                Val::Client(c) => Some(c.site),
+                _ => None,
+            };
             let urls = match &u {
                 Val::Object(o) => e.texts(&e.lookup(o, self.w.k.url)),
-                Val::Result(r) => match self.w.node(*r) {
+                Val::Result(_) | Val::Client(_) if let Some(r) = &made => match self.w.node(*r) {
                     // fetch(new Request(url, options))
                     Node::New(..) => match e.given(*r, 0, env) {
                         Some(a) => {
@@ -1260,10 +1287,14 @@ impl Finder<'_> {
                 _ => e.texts(&[u.clone()]),
             };
             for url in urls {
-                // a path relative to the page is not one of its API's
-                if matches!(url.first(), Some(Part::Lit(a)) if !self.w.str(*a).starts_with('/') && !self.w.str(*a).contains("://"))
-                {
-                    continue;
+                // a file beside the page is not one of its API's
+                if let Some(Part::Lit(a)) = url.first() {
+                    let s = self.w.str(*a);
+                    let file = |s: &str| s.rsplit('/').next().is_some_and(|f| f.contains('.'));
+                    let rooted = s.starts_with(['/', '.']) || s.contains("://");
+                    if !rooted && (!s.contains('/') || file(s)) {
+                        continue;
+                    }
                 }
                 out.push(Request { body: body.clone(), ..Request::new(url, methods.clone()) });
             }
@@ -1349,7 +1380,9 @@ impl Finder<'_> {
                 Some(m) => smallvec![Some(m)],
                 None => self.methods(e, options.as_ref(), Some(Method::Get)),
             };
-            let base = self.option_base(e, options.as_ref()).unwrap_or_else(|| base.clone());
+            // clients that take everything in their options: ky, ofetch
+            let all = arg(next).filter(|_| at_options > next && options.is_none());
+            let base = self.option_base(e, options.as_ref().or(all.as_ref())).unwrap_or_else(|| base.clone());
             let mut body = Vec::new();
             if at_options > next {
                 body = arg(next).map(|b| fields(self.w, e, &b)).unwrap_or_default();
@@ -1357,7 +1390,6 @@ impl Finder<'_> {
             if let Some(o) = &options {
                 merge(&mut body, &self.body(e, o));
             }
-            // clients that take everything in their options: ky, ofetch
             if at_options > next
                 && let Some(o) = arg(next)
             {
@@ -1387,7 +1419,7 @@ impl Finder<'_> {
                 // an interceptor leaves alone what has its base already
                 let base = match (&base, t.first()) {
                     (Base::Known(b), Some(Part::Lit(a)))
-                        if !client
+                        if (!client || self.rewrites.iter().any(|r| r.split_last().is_some_and(|(_, r)| r == &b[..])))
                             && matches!(b[..], [Part::Lit(b)] if self.w.str(*a).starts_with(self.w.str(b))) =>
                     {
                         &Base::None
@@ -1427,7 +1459,15 @@ impl Finder<'_> {
                     let verb = |key| e.lookup(&o, key).iter().find_map(|v| self.method_of(v));
                     let method = verb(k.method).or_else(|| verb(k.kind));
                     let url = [k.url, k.path].into_iter().find(|&u| has(&o, u) && (u == k.url || method.is_some()));
-                    let Some(url) = url else { continue };
+                    let Some(url) = url else {
+                        // `send({...options})`: a call of the function tells
+                        let open = |e: &Entry| matches!(e, Entry::Spread(v) if v.iter().any(|v| matches!(v, Val::Open(_))));
+                        if o.entries.iter().any(open) {
+                            let bare = Request::new(smallvec![Part::Unknown], smallvec![None]);
+                            out.push(Request { guess: true, bare: true, ..bare });
+                        }
+                        continue;
+                    };
                     let lower = name.to_ascii_lowercase();
                     let named = ["request", "ajax", "axios", "fetch", "http", "upload", "download", "socket", "send"]
                         .iter()
@@ -1462,7 +1502,15 @@ impl Finder<'_> {
                         continue;
                     }
                     let methods = self.methods(e, Some(&options), None);
-                    let base = self.option_base(e, Some(&options)).unwrap_or(Base::None);
+                    // a method of its own that a client made with a base has
+                    let client = match s.node(callee) {
+                        Node::Member(o, _) => match &e.eval(At { file: at.file, id: o }, env)[..] {
+                            [c @ Val::Client(_)] => self.base(e, c, false),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let base = self.option_base(e, Some(&options)).or(client).unwrap_or(Base::None);
                     for t in e.texts(&[v.clone()]) {
                         if let Some(url) = shape::join(w, &base, &t) {
                             out.push(Request {

@@ -799,6 +799,11 @@ impl Lower<'_> {
                         self.out.member_writes.push(MemberWrite { object: target, key: None, write });
                         self.out.written.entry(sym).or_default().push(i);
                     }
+                    Node::Member(..) => {
+                        let spread = self.node(Node::Spread(s));
+                        let write = Write { value: spread, ..w };
+                        self.out.member_writes.push(MemberWrite { object: target, key: None, write });
+                    }
                     _ => {}
                 }
             }

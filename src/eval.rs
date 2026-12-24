@@ -1790,6 +1790,10 @@ impl<'w> Eval<'w> {
                             [Val::Str(t)] => return make(Base::Known(t.clone())),
                             _ if written => return make(Base::Unknown),
                             [Val::Open(_)] => return make(Base::Unknown),
+                            // `{timeout, ...options}`: a call of the function tells
+                            _ if create && let Some(open) = v.iter().find(|v| matches!(v, Val::Open(_))) => {
+                                return Some(open.clone());
+                            }
                             _ => unknown = true,
                         }
                     }
