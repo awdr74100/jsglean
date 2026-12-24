@@ -581,6 +581,7 @@ impl Lower<'_> {
         let n = match self.symbol(r) {
             Some(s) => Node::Ref(s),
             None if r.name == "undefined" => Node::Undef,
+            None if r.name == "arguments" && self.this_func() != TOP => Node::Rest(self.this_func(), 0),
             None => Node::Global(self.atom(&r.name)),
         };
         self.node(n)
@@ -730,8 +731,8 @@ impl Lower<'_> {
             },
             Expression::TaggedTemplateExpression(t) => {
                 self.expr(&t.tag);
-                self.template(&t.quasi);
-                Node::Opaque
+                // most tags keep the text: gql`query {…}`
+                self.template(&t.quasi)
             }
             Expression::ImportMeta(_) => Node::Global(self.atom("import.meta")),
             Expression::JSXElement(_) | Expression::JSXFragment(_) => Node::Opaque,

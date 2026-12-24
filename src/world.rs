@@ -22,7 +22,7 @@ macro_rules! keys {
 
 keys! {
     a = "a", d = "d", n = "n", o = "o", s = "s", i = "i", t = "t", default = "default",
-    exports = "exports", prototype = "prototype", window = "window", arguments = "arguments",
+    exports = "exports", prototype = "prototype", window = "window",
     apply = "apply", call = "call", bind = "bind", push = "push", get = "get", value = "value",
     base_url = "baseURL", base_url2 = "baseUrl", prefix_url = "prefixUrl", prefix = "prefix",
     url = "url", uri = "uri", path = "path", method = "method", kind = "type", data = "data",
@@ -351,15 +351,12 @@ impl World {
                     continue;
                 }
                 let func = match s.node(given) {
-                    Node::Global(a) if a == k.arguments => {
-                        let mut f = site.func;
-                        while f != TOP && s.funcs[f as usize].arrow {
-                            f = s.funcs[f as usize].parent;
-                        }
-                        f
-                    }
+                    Node::Rest(f, 0) => f,
                     Node::Ref(sym) => match s.symbols[sym as usize].writes[..] {
-                        [w] if matches!(s.node(w.value), Node::Global(a) if a == k.arguments) => w.func,
+                        [w] => match s.node(w.value) {
+                            Node::Rest(f, 0) => f,
+                            _ => continue,
+                        },
                         _ => continue,
                     },
                     _ => continue,

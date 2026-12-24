@@ -86,6 +86,8 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
         }
     }
     let s = s.trim();
+    // ./x of the page's own directory
+    let s = s.strip_prefix('.').filter(|r| r.starts_with('/')).unwrap_or(s);
     let (s, _) = s.split_once('#').unwrap_or((s, ""));
     let (path, query) = s.split_once('?').unwrap_or((s, ""));
     let mut names: Vec<String> = query
