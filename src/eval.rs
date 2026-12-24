@@ -414,6 +414,11 @@ impl<'w> Eval<'w> {
                 for v in self.eval(here(o), env) {
                     self.member(&v, key).into_iter().for_each(|v| add(&mut out, v));
                 }
+                if out.iter().all(|v| matches!(v, Val::Unknown | Val::Undef | Val::Open(_)))
+                    && let Some(Some(shared)) = self.w.shared.get(&key)
+                {
+                    return self.eval(*shared, &None);
+                }
                 out
             }
             Node::Index(o, i) => {

@@ -154,6 +154,8 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
     if path.contains("://") || path.contains("//") {
         return None;
     }
+    // ./x and x are the same
+    let path = path.strip_prefix('.').filter(|p| p.starts_with('/')).unwrap_or(path);
     // ../x, from the page
     let known = path.trim_start_matches("../");
     let up = &path[..path.len() - known.len()];
@@ -214,9 +216,19 @@ fn placeholders(path: &str) -> Option<String> {
                 // {x}:verb
                 out.push_str("{x}");
                 out.push_str(&known);
+            } else if known == "v" && first == 1 {
+                // v{version}
+                out.push_str("v{x}");
             } else {
                 return None;
             }
+        } else if let Some((var, rest)) = seg.strip_prefix("{{").and_then(|s| s.split_once("}}"))
+            && name(var)
+            && rest.starts_with('.')
+        {
+            // {{name}}.json
+            out.push_str("{x}");
+            out.push_str(rest);
         } else {
             out.push_str(seg);
         }

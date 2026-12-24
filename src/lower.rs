@@ -30,6 +30,7 @@ pub fn lower(url: &str, source: &str, names: &Names) -> Option<Script> {
         names,
         func: TOP,
         guard: TOP,
+        method: None,
         at: 0,
         out: Script {
             url: url.into(),
@@ -76,6 +77,8 @@ struct Lower<'s> {
     /// The condition what is read runs under.
     guard: Id,
     at: u32,
+    /// The class whose method the function read next is: `this.m = function`.
+    method: Option<Id>,
     out: Script,
 }
 
@@ -528,6 +531,7 @@ impl Lower<'_> {
     }
 
     fn member_write(&mut self, m: &MemberExpression, value: Id) {
+        let at = self.at;
         let (object, key) = match m {
             MemberExpression::StaticMemberExpression(m) => {
                 (self.expr(&m.object), Some(self.atom(&m.property.name)))
@@ -545,11 +549,20 @@ impl Lower<'_> {
                 (o, k)
             }
         };
+        self.at = at;
         let write = self.write(value);
         self.record_write(object, key, write);
     }
 
     fn record_write(&mut self, object: Id, key: Option<Atom>, write: Write) {
+        // var _this = this
+        let object = match self.out.node(object) {
+            Node::Ref(sym) => match self.out.symbols[sym as usize].writes[..] {
+                [w] if matches!(self.out.node(w.value), Node::This(_)) => w.value,
+                _ => object,
+            },
+            _ => object,
+        };
         if let Node::This(f) = self.out.node(object)
             && f != TOP
             && let Owner::Class(c) = self.own_class(f)
@@ -909,8 +922,17 @@ impl Lower<'_> {
     fn assignment(&mut self, a: &AssignmentExpression) -> Id {
         use AssignmentOperator as Op;
         if a.operator == Op::Assign {
+            if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                && matches!(m.object, Expression::ThisExpression(_))
+                && matches!(a.right, Expression::FunctionExpression(_))
+                && self.this_func() != TOP
+                && let Owner::Class(c) = self.own_class(self.this_func())
+            {
+                self.method = Some(c);
+            }
             let value = self.expr(&a.right);
-            self.at = a.span.start;
+            // written once its value is known: `o.url = base + o.url`
+            self.at = a.span.end.saturating_sub(1);
             self.assign(&a.left, value);
             return value;
         }
@@ -933,7 +955,7 @@ impl Lower<'_> {
             Op::LogicalAnd => Node::And(old, right),
             _ => Node::Opaque,
         };
-        self.at = a.span.start;
+        self.at = a.span.end.saturating_sub(1);
         let value = self.node(n);
         self.assign(&a.left, value);
         value
@@ -1030,6 +1052,10 @@ impl Lower<'_> {
     }
 
     fn function(&mut self, f: &Function, owner: Owner) -> Id {
+        let owner = match self.method.take() {
+            Some(c) if owner == Owner::None => Owner::Class(c),
+            _ => owner,
+        };
         let saved = self.enter(owner, false, &f.params);
         if let Some(b) = &f.body {
             self.statements(&b.statements);

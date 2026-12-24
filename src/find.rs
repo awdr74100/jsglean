@@ -126,6 +126,8 @@ struct Finder<'w> {
     /// Functions a request is sent from, however far down.
     sending: FxHashSet<At>,
     rewrites: Vec<Text>,
+    /// Calls whose result is told a verb at once.
+    chained: FxHashMap<At, Method>,
     /// What the scripts use as only a client is used: `x.interceptors`.
     evidence: FxHashSet<Identity>,
 }
@@ -200,7 +202,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
     }
     let owner: FxHashMap<At, Id> = sites.iter().copied().collect();
     let finder =
-        Finder { w, sending: sending(w, &sites, &callers, &owner), callers, rewrites: rewrites(&eval(), w, &sites), evidence: evidence(w) };
+        Finder { w, sending: sending(w, &sites, &callers, &owner), callers, rewrites: rewrites(&eval(), w, &sites), evidence: evidence(w), chained: chained(w, &sites) };
 
     let mut found: Vec<(Vec<Found>, SmallVec<[At; 2]>, bool)> = sites
         .par_chunks(CHUNK / 32)
@@ -292,6 +294,24 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
     (settle(all), strings)
 }
 
+/// `send(url).post(body)`: the verb a call's result is told.
+fn chained(w: &World, sites: &[(At, Id)]) -> FxHashMap<At, Method> {
+    sites
+        .iter()
+        .filter_map(|&(at, _)| {
+            let s = w.script(at);
+            let Node::Call(callee, _) = s.node(at.id) else { return None };
+            let Node::Member(o, name) = s.node(callee) else { return None };
+            let Node::Call(inner, _) = s.node(o) else { return None };
+            // a client's own methods return what is no request any more
+            if matches!(s.node(inner), Node::Member(..)) {
+                return None;
+            }
+            Some((At { file: at.file, id: o }, Method::verb(w.str(name))?))
+        })
+        .collect()
+}
+
 /// One route for each method and path; none for a path whose method another
 /// tells, or for the end of a route whose base is known.
 fn settle(all: Vec<Found>) -> Vec<Found> {
@@ -319,10 +339,26 @@ fn settle(all: Vec<Found>) -> Vec<Found> {
         }
     }
     out.retain(|f| {
-        (f.method.is_some() || !told.contains(&(f.shape.path.clone(), f.shape.partial)))
+        (f.method.is_some()
+            || !told.contains(&(f.shape.path.clone(), f.shape.partial))
+                && !(f.shape.path.contains("{x}") && told.iter().any(|(p, partial)| {
+                    *partial == f.shape.partial && covers(&f.shape.path, p)
+                })))
             && !(f.shape.partial && ends.contains(&(f.method, f.shape.path.clone())))
     });
     out
+}
+
+/// Whether a path with `{x}` stands for another.
+fn covers(general: &str, path: &str) -> bool {
+    let (mut a, mut b) = (general.split('/'), path.split('/'));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y || x == "{x}" && !y.is_empty() => {}
+            _ => return false,
+        }
+    }
 }
 
 fn merge(into: &mut Vec<String>, from: &[String]) {
@@ -628,6 +664,11 @@ fn changes(w: &World) -> Changes {
             let at = |id| At { file: file as u32, id };
             let mut out = Vec::new();
             for m in &s.member_writes {
+                // objects written by the name they are bound to are read so
+                let own = match s.node(m.object) {
+                    Node::Ref(sym) => &s.symbols[sym as usize].writes[..],
+                    _ => &[],
+                };
                 let made = match s.node(m.object) {
                     Node::Ref(sym) => match s.symbols[sym as usize].writes[..] {
                         // by the name it was made under: read with that name
@@ -638,7 +679,11 @@ fn changes(w: &World) -> Changes {
                     _ => continue,
                 };
                 e.restart(FEW);
-                let owners = e.eval(at(made), &None);
+                let mut owners = e.eval(at(made), &None);
+                owners.retain(|v| {
+                    !matches!(v, Val::Object(o) if o.site.file == file as u32
+                        && own.iter().any(|w| w.func == m.write.func && holds(s, w.value, o.site.id, 0)))
+                });
                 if !owners.iter().any(|v| matches!(v, Val::Instance(_) | Val::This(..) | Val::Object(_))) {
                     continue;
                 }
@@ -685,6 +730,19 @@ fn changes(w: &World) -> Changes {
         }
     }
     out
+}
+
+/// Whether a value is what an object literal gives it: `o || {}`.
+fn holds(s: &Script, value: Id, object: Id, deep: u32) -> bool {
+    value == object
+        || deep < 8
+            && match s.node(value) {
+                Node::Or(a, b) | Node::And(a, b) | Node::Nullish(a, b) | Node::Default(a, b) => {
+                    holds(s, a, object, deep + 1) || holds(s, b, object, deep + 1)
+                }
+                Node::Cond(_, a, b) => holds(s, a, object, deep + 1) || holds(s, b, object, deep + 1),
+                _ => false,
+            }
 }
 
 /// What a member was written to.
@@ -829,7 +887,7 @@ impl Finder<'_> {
             }
             let at = binds.last().map_or(sink, |b| b.call);
             let mut methods = r.methods;
-            if methods[..] == [None] {
+            if opaque && methods[..] == [None] {
                 // request({path, method}) that sends in a way not read
                 let told = (0..binds.len()).rev().find_map(|i| {
                     let env = environment(e, &binds[i + 1..]);
@@ -841,6 +899,10 @@ impl Finder<'_> {
                     })
                 });
                 methods = smallvec![told];
+            }
+            // send(url).post(body)
+            if let Some(&m) = self.chained.get(&sink) {
+                methods = smallvec![Some(m)];
             }
             for m in methods {
                 if shape.partial && m.is_none() {
@@ -913,7 +975,9 @@ impl Finder<'_> {
                 None => Some(Base::None),
             },
             // handed in by a call that says no more
-            Val::Open(f) if self.callers.contains_key(f) => Some(Base::Unknown),
+            // or by one the scripts do not show; a class nothing makes is
+            // made by its framework, with the framework's client
+            Val::Open(f) if self.callers.contains_key(f) || !self.is_constructor(*f) => Some(Base::Unknown),
             _ => match &self.rewrites[..] {
                 [t] if this => {
                     let known = matches!(t.last(), Some(Part::Hole));
@@ -1251,7 +1315,17 @@ impl Finder<'_> {
                         }
                     }
                 }
-                if let Some(url) = shape::join(self.w, &base, &t) {
+                // an interceptor leaves alone what has its base already
+                let base = match (&base, t.first()) {
+                    (Base::Known(b), Some(Part::Lit(a)))
+                        if !client
+                            && matches!(b[..], [Part::Lit(b)] if self.w.str(*a).starts_with(self.w.str(b))) =>
+                    {
+                        &Base::None
+                    }
+                    _ => &base,
+                };
+                if let Some(url) = shape::join(self.w, base, &t) {
                     out.push(Request {
                         url,
                         methods: methods.clone(),
@@ -1415,7 +1489,20 @@ impl Finder<'_> {
                 }
                 let sends = matches!(&f, Val::Func(f, _) if self.sending.contains(f));
                 let known = e.identity(&f).is_some_and(|i| self.evidence.contains(&i));
-                if let Some(c) = e.made(here(callee)) {
+                // a client's method of any name: s.fetchText(path, options)
+                let of = match s.node(callee) {
+                    Node::Member(o, _) => e.made(here(o)).filter(|c| matches!(c.base, Base::Known(_))),
+                    _ => None,
+                };
+                if let Some(c) = of {
+                    let base = self.base(e, &Val::Client(c), false).unwrap_or(Base::Unknown);
+                    self.described(e, &mut requests, callee, list, at, env);
+                    for r in &mut requests {
+                        if let Some(url) = shape::join(w, &base, &r.url) {
+                            r.url = url;
+                        }
+                    }
+                } else if let Some(c) = e.made(here(callee)) {
                     let base = self.base(e, &Val::Client(c), false).unwrap_or(Base::Unknown);
                     self.sent(e, &mut requests, None, &base, true, list, at, env, true);
                 } else if known {
@@ -1457,6 +1544,10 @@ impl Finder<'_> {
         }
         // two pieces known, or it is what the code writes anyway
         let mut known = literal::strings(t);
+        // a page's section
+        if literal::strings(t).any(|a| self.w.str(a).contains('#')) {
+            return None;
+        }
         known.next()?;
         let word = |a: Atom| self.w.str(a).bytes().filter(u8::is_ascii_alphabetic).count() > 1;
         if !known.any(word) {
@@ -1468,6 +1559,11 @@ impl Finder<'_> {
     }
 
     /// The base a request's own options give.
+    fn is_constructor(&self, f: At) -> bool {
+        let s = self.w.script(f);
+        matches!(s.funcs[f.id as usize].owner, Owner::Class(c) if s.classes[c as usize].ctor == Some(f.id))
+    }
+
     fn option_base(&self, e: &Eval, options: Option<&Vals>) -> Option<Base> {
         let k = &self.w.k;
         for o in options? {

@@ -73,6 +73,9 @@ pub struct World {
     pub iterated: FxHashMap<At, At>,
     /// Names of members the scripts give a value.
     pub assigned: FxHashSet<Atom>,
+    /// Members every component has: `Vue.prototype.$http = client`. `None`
+    /// where two are given one name.
+    pub shared: FxHashMap<Atom, Option<At>>,
     /// Getters nothing reads.
     unread: FxHashSet<At>,
 }
@@ -95,6 +98,7 @@ impl World {
             iterated: FxHashMap::default(),
             assigned: FxHashSet::default(),
             unread: FxHashSet::default(),
+            shared: FxHashMap::default(),
         };
         for (i, s) in w.scripts.iter().enumerate() {
             for &(name, sym) in &s.globals {
@@ -114,7 +118,17 @@ impl World {
             .par_iter()
             .map(|s| s.nodes.iter().filter_map(|n| if let Node::Member(_, k) = n { Some(*k) } else { None }).collect())
             .reduce(FxHashSet::default, |a, b| if a.len() < b.len() { &b | &a } else { &a | &b });
+        let properties = w.names.get_or_intern_static("globalProperties");
         for (file, s) in w.scripts.iter().enumerate() {
+            for m in &s.member_writes {
+                if let (Some(key), Node::Member(_, on)) = (m.key, s.node(m.object))
+                    && (on == w.k.prototype || on == properties)
+                    && !matches!(s.node(m.write.value), Node::Fn(_))
+                {
+                    let at = At { file: file as u32, id: m.write.value };
+                    w.shared.entry(key).and_modify(|v| *v = None).or_insert(Some(at));
+                }
+            }
             let getters = s.classes.iter().flat_map(|c| &c.members).filter(|m| m.kind == PropKind::Getter);
             w.unread.extend(getters.filter(|m| !read.contains(&m.key)).filter_map(|m| match s.node(m.value) {
                 Node::Fn(id) => Some(At { file: file as u32, id }),
@@ -171,7 +185,10 @@ impl World {
             return self.files.get(spec).copied();
         }
         let url = Url::parse(base).ok()?.join(spec).ok()?;
-        self.files.get(url.as_str()).copied()
+        // sources name a module without its extension
+        ["", ".js", ".mjs", ".ts", ".tsx", ".jsx", "/index.js", "/index.mjs", "/index.ts"]
+            .iter()
+            .find_map(|end| self.files.get(format!("{url}{end}").as_str()).copied())
     }
 
     /// Finds the tables of modules bundlers write: an object or an array of
