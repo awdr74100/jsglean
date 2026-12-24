@@ -69,6 +69,8 @@ pub struct World {
     globals: FxHashMap<Atom, Option<At>>,
     /// Functions that only pass their arguments on, and to what.
     pub forwards: FxHashMap<At, At>,
+    /// Functions written into `list.map(…)` and its like, and the list.
+    pub iterated: FxHashMap<At, At>,
 }
 
 impl World {
@@ -86,6 +88,7 @@ impl World {
             requires: FxHashMap::default(),
             globals: FxHashMap::default(),
             forwards: FxHashMap::default(),
+            iterated: FxHashMap::default(),
         };
         for (i, s) in w.scripts.iter().enumerate() {
             for &(name, sym) in &s.globals {
@@ -346,6 +349,14 @@ impl World {
             for site in &s.sites {
                 let Node::Call(callee, args) = s.node(site.node) else { continue };
                 let Node::Member(target, name) = s.node(callee) else { continue };
+                if let Some(&f) = s.list(args).first()
+                    && let Node::Fn(f) = s.node(f)
+                    && matches!(self.str(name), "map" | "forEach" | "flatMap" | "filter" | "some" | "every" | "find")
+                {
+                    let file = file as u32;
+                    self.iterated.insert(At { file, id: f }, At { file, id: target });
+                    continue;
+                }
                 let [_, given] = *s.list(args) else { continue };
                 if name != k.apply {
                     continue;

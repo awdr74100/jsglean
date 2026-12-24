@@ -551,9 +551,11 @@ impl<'w> Eval<'w> {
             // `config.base || "/api"`: what is not known says nothing, and an
             // empty default says no more
             let blank = |v: &Val| matches!(v, Val::Unknown | Val::Extern(_) | Val::Result(_));
+            if !and && !out.is_empty() && matches!(&b[..], [Val::Str(t)] if t.is_empty()) {
+                return out;
+            }
             if !and && out.iter().any(blank) {
                 match &b[..] {
-                    [Val::Str(t)] if t.is_empty() => return out,
                     [Val::Str(_)] => out.retain(|v| !blank(v)),
                     _ => {}
                 }
@@ -1046,6 +1048,16 @@ impl<'w> Eval<'w> {
                 return self.argument(&fr.args, i);
             }
             e = &fr.up;
+        }
+        // what an array's method calls it with
+        if i == 0
+            && let Some(&list) = self.w.iterated.get(&f)
+            && let [Val::Array(a)] = &self.eval(list, env)[..]
+            && !a.is_empty()
+        {
+            let mut out = Vals::new();
+            a.iter().flatten().for_each(|v| add(&mut out, v.clone()));
+            return out;
         }
         self.open(f);
         one(Val::Open(f))

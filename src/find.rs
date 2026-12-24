@@ -101,6 +101,8 @@ struct Request {
     query: Vec<String>,
     /// Told to be a request only by its look.
     guess: bool,
+    /// Nothing of its path is known but its client's base.
+    bare: bool,
 }
 
 /// A call of a function being read.
@@ -218,6 +220,10 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                     _ => {}
                 }
             }
+            // an address the page goes to is not one it asks
+            inner.extend(
+                s.member_writes.iter().filter(|m| m.key == Some(w.k.href)).map(|m| m.write.value),
+            );
             (0..s.nodes.len() as Id)
                 .filter(|id| !inner.contains(id))
                 .filter_map(|id| finder.sum(&e, At { file: file as u32, id }))
@@ -586,8 +592,16 @@ impl Finder<'_> {
             }
             return;
         }
-        for r in requests {
-            let Some(mut shape) = shape::route(self.w, &r.url) else { continue };
+        let shapes: Vec<Option<Shape>> = requests.iter().map(|r| shape::route(self.w, &r.url)).collect();
+        // `base ? base + path : path`: with a base not known, path alone is
+        // no route
+        let partial: FxHashSet<String> =
+            shapes.iter().flatten().filter(|s| s.partial).map(|s| s.path.clone()).collect();
+        for (r, shape) in requests.into_iter().zip(shapes) {
+            let Some(mut shape) = shape else { continue };
+            if r.bare || !shape.partial && partial.contains(&shape.path) {
+                continue;
+            }
             if r.guess && shape.partial {
                 continue;
             }
@@ -981,6 +995,7 @@ impl Finder<'_> {
                 let base = self.option_base(e, Some(&v)).unwrap_or_else(|| base.clone());
                 let body = self.body(e, &v);
                 for t in e.texts(&urls) {
+                    let bare = matches!(t[..], [Part::Unknown]);
                     if let Some(url) = shape::join(self.w, &base, &t) {
                         out.push(Request {
                             url,
@@ -988,6 +1003,7 @@ impl Finder<'_> {
                             body: body.clone(),
                             query: self.query(e, &v),
                             guess: !client,
+                        bare,
                         });
                     }
                 }
@@ -1022,6 +1038,7 @@ impl Finder<'_> {
                 }
             }
             for t in texts {
+                let bare = matches!(t[..], [Part::Unknown]);
                 if base == Base::None {
                     let rooted = match t.first() {
                         Some(Part::Lit(a)) => {
@@ -1045,6 +1062,7 @@ impl Finder<'_> {
                         body: body.clone(),
                         query: options.as_ref().map(|o| self.query(e, o)).unwrap_or_default(),
                         guess: !client,
+                        bare,
                     });
                 }
             }
@@ -1090,6 +1108,7 @@ impl Finder<'_> {
                                 body: self.body(e, &v),
                                 query: self.query(e, &v),
                                 guess: true,
+                                bare: false,
                             });
                         }
                     }
@@ -1113,6 +1132,7 @@ impl Finder<'_> {
                                 body: self.body(e, &options),
                                 query: self.query(e, &options),
                                 guess: true,
+                                bare: false,
                             });
                         }
                     }
@@ -1205,6 +1225,9 @@ impl Finder<'_> {
         }
         for r in requests {
             let Some(mut shape) = shape::route(w, &r.url) else { continue };
+            if r.bare {
+                continue;
+            }
             merge(&mut shape.query, &r.query);
             for m in r.methods {
                 if shape.partial && (m.is_none() || r.guess) {
@@ -1220,7 +1243,12 @@ impl Finder<'_> {
     fn sum(&self, e: &Eval, at: At) -> Option<Found> {
         let s = self.w.script(at);
         let named = match s.node(at.id) {
-            Node::Concat(l) => s.list(l).iter().any(|&p| matches!(s.node(p), Node::Ref(_) | Node::Member(..))),
+            // a base with a name, and what follows it
+            Node::Concat(l) => s
+                .list(l)
+                .iter()
+                .find(|&&p| !matches!(s.node(p), Node::Str(a) if a == self.w.k.empty))
+                .is_some_and(|&p| matches!(s.node(p), Node::Ref(_) | Node::Member(..))),
             Node::Call(c, _) => matches!(s.node(c), Node::Member(o, n)
                 if n == self.w.k.concat && matches!(s.node(o), Node::Str(_))),
             _ => false,
@@ -1336,7 +1364,7 @@ impl Finder<'_> {
 
 impl Request {
     fn new(url: Text, methods: SmallVec<[Option<Method>; 1]>) -> Self {
-        Self { url, methods, body: Vec::new(), query: Vec::new(), guess: false }
+        Self { url, methods, body: Vec::new(), query: Vec::new(), guess: false, bare: false }
     }
 }
 
