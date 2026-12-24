@@ -60,6 +60,10 @@ impl Method {
         match s {
             "del" => Some(Self::Delete),
             "getJSON" => Some(Self::Get),
+            // `$axios.$get`: the body of the answer, not the answer
+            _ if s.len() > 3 && s.starts_with('$') => {
+                Self::parse(&s[1..]).filter(|_| s[1..].bytes().all(|b| b.is_ascii_lowercase()))
+            }
             _ if s.bytes().all(|b| b.is_ascii_lowercase()) || s.bytes().all(|b| b.is_ascii_uppercase()) => {
                 Self::parse(s)
             }

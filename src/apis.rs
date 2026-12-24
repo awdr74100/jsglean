@@ -39,6 +39,7 @@ pub fn find(w: &World, e: &Eval, sites: &[(At, Id)]) -> Vec<Found> {
             a.procedure(at, &links, &mut out);
         }
     }
+    a.described(&mut out);
     a.markup(&mut out);
     out
 }
@@ -353,6 +354,43 @@ impl<'w, 'e> Apis<'w, 'e> {
             && let Some(url) = self.prop(o, Some(self.w.k.url))
         {
             post(out, url);
+        }
+    }
+
+    // Requests described by generated clients.
+
+    /// `{url, options: {method}}`: what a generated client makes of each
+    /// operation, for one function that puts the base in front and sends it.
+    fn described(&self, out: &mut Vec<Found>) {
+        let k = &self.w.k;
+        let Some(options) = self.w.names.get("options") else { return };
+        for (file, s) in self.w.scripts.iter().enumerate() {
+            for (id, n) in s.nodes.iter().enumerate() {
+                let Node::Object(l) = *n else { continue };
+                let given = |name| s.entries(l).iter().any(|p| p.key == name && matches!(p.kind, PropKind::Value));
+                if l.len != 2 || !given(k.url) || !given(options) {
+                    continue;
+                }
+                let at = At { file: file as u32, id: id as Id };
+                let (Some(url), Some(o)) = (self.prop(at, Some(k.url)), self.prop(at, Some(options))) else { continue };
+                self.e.restart(FEW);
+                let method = self.e.eval(o, &None).iter().find_map(|v| match v {
+                    Val::Object(o) => self.e.lookup(o, k.method).iter().find_map(|v| match v {
+                        Val::Str(t) => match t[..] {
+                            [Part::Lit(a)] => Method::parse(self.w.str(a)),
+                            _ => None,
+                        },
+                        _ => None,
+                    }),
+                    _ => None,
+                });
+                let Some(method) = method else { continue };
+                for v in self.e.eval(url, &None) {
+                    if let Val::Str(t) = v {
+                        self.found(out, at, &Base::Unknown, &t, method);
+                    }
+                }
+            }
         }
     }
 

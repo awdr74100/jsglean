@@ -422,6 +422,10 @@ impl<'w> Eval<'w> {
                 for v in self.eval(here(o), env) {
                     self.member(&v, key).into_iter().for_each(|v| add(&mut out, v));
                 }
+                // a framework puts more on the `this` of an object's methods
+                if out.iter().any(|v| matches!(v, Val::Undef)) && self.is_own(here(o)) {
+                    out = out.into_iter().map(|v| if matches!(v, Val::Undef) { Val::Unknown } else { v }).collect();
+                }
                 if out.iter().all(|v| matches!(v, Val::Unknown | Val::Undef | Val::Open(_)))
                     && let Some(Some(shared)) = self.w.shared.get(&key)
                 {
@@ -886,6 +890,12 @@ impl<'w> Eval<'w> {
             }
             Val::Str(t) if key == k.origin => one(Val::Str(self.origin(t))),
             Val::Str(t) if key == k.href => one(Val::Str(t.clone())),
+            // strings have no such member: it is an address
+            Val::Str(t) => match self.w.str(key) {
+                "pathname" => one(Val::Str(self.pathname(t))),
+                "search" | "hash" => one(Val::Str(Text::new())),
+                _ => one(Val::Unknown),
+            },
             _ => one(Val::Unknown),
         }
     }
@@ -1901,6 +1911,46 @@ impl<'w> Eval<'w> {
                     Some(c) if !matches!(c, Val::Unreadable) => add(&mut out, c),
                     _ => add(&mut out, Val::Result(at)),
                 },
+            }
+        }
+        out
+    }
+
+    /// Whether an expression is `this`, or a name for it.
+    fn is_own(&self, at: At) -> bool {
+        let s = self.w.script(at);
+        match s.node(at.id) {
+            Node::This(_) => true,
+            Node::Ref(sym) => {
+                matches!(s.symbols[sym as usize].writes[..], [w] if matches!(s.node(w.value), Node::This(_)))
+            }
+            _ => false,
+        }
+    }
+
+    /// The path of an address, without its query.
+    fn pathname(&self, t: &Text) -> Text {
+        let mut out = Text::new();
+        for (i, p) in t.iter().enumerate() {
+            let Part::Lit(a) = p else {
+                if i > 0 || t.len() == 1 {
+                    out.push(*p);
+                }
+                continue;
+            };
+            let mut s = self.w.str(*a);
+            if i == 0
+                && let Some(host) = s.find("://")
+            {
+                s = s[host + 3..].find('/').map_or("", |i| &s[host + 3 + i..]);
+            }
+            let end = s.find(['?', '#']);
+            let s = &s[..end.unwrap_or(s.len())];
+            if !s.is_empty() {
+                out.push(Part::Lit(self.w.names.get_or_intern(s)));
+            }
+            if end.is_some() {
+                break;
             }
         }
         out
