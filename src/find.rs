@@ -19,6 +19,8 @@ const WAYS: usize = 4000;
 /// The same while none of them has led to a route: `map.get(key)` looks like
 /// a request until every call has been read.
 const VAIN: usize = 150;
+/// How many hands a function is followed through.
+const HANDED: usize = 2;
 /// Calls one evaluator reads. Fixed, so that what it remembers, and with it
 /// the result, does not depend on the machine.
 const CHUNK: usize = 512;
@@ -158,12 +160,37 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
         .flatten_iter()
         .collect();
     let mut callers = Callers::default();
-    for (f, call, is_new) in calls {
-        callers.entry(f).or_default().push((call, is_new));
-    }
-    for c in callers.values_mut() {
-        c.sort_unstable();
-        c.dedup();
+    let add = |callers: &mut Callers, calls: Vec<(At, At, bool)>| {
+        for (f, call, is_new) in calls {
+            callers.entry(f).or_default().push((call, is_new));
+        }
+        for c in callers.values_mut() {
+            c.sort_unstable();
+            c.dedup();
+        }
+    };
+    add(&mut callers, calls);
+    // a function called through what another is given: `this.client.send()`,
+    // `callback()`. Told by the calls found so far, a few times over.
+    for _ in 0..HANDED {
+        let known = &callers;
+        let more: Vec<(At, At, bool)> = sites
+            .par_chunks(CHUNK)
+            .map(|sites| {
+                let e = &eval();
+                let mut out = Vec::new();
+                for &(at, _) in sites {
+                    handed(e, known, at, &mut out);
+                }
+                out
+            })
+            .flatten_iter()
+            .filter(|(f, call, new)| !known.get(f).is_some_and(|c| c.contains(&(*call, *new))))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        add(&mut callers, more);
     }
     let owner: FxHashMap<At, Id> = sites.iter().copied().collect();
     let finder =
@@ -179,7 +206,7 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                 let mut used = SmallVec::new();
                 let mut ways = 0;
                 e.restart(if finder.likely(at) { STEPS } else { FEW });
-                finder.expand(e, at, &mut Vec::new(), &mut ways, &mut one, &mut used);
+                finder.expand(e, at, false, &mut Vec::new(), &mut ways, &mut one, &mut used);
                 if !one.is_empty() {
                     out.push((one, used, false));
                     continue;
@@ -187,9 +214,12 @@ pub fn find(w: &World) -> (Vec<Found>, FxHashSet<Atom>) {
                 // a call into a library the page bundles: it sends, but how is
                 // not read, and the call itself says enough
                 e.restart(FEW);
-                finder.opaque(e, at, &mut one);
+                ways = 0;
+                used.clear();
+                finder.expand(e, at, true, &mut Vec::new(), &mut ways, &mut one, &mut used);
                 if !one.is_empty() {
-                    out.push((one, smallvec![at], true));
+                    used.insert(0, at);
+                    out.push((one, used, true));
                 }
             }
             out
@@ -328,6 +358,34 @@ fn callees(e: &Eval, at: At, out: &mut Vec<(At, At, bool)>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The functions a call calls that its own function was handed, told by who
+/// calls that one.
+fn handed(e: &Eval, callers: &Callers, at: At, out: &mut Vec<(At, At, bool)>) {
+    let s = e.w.script(at);
+    let Node::Call(callee, _) = s.node(at.id) else { return };
+    let callee = At { file: at.file, id: callee };
+    e.restart(FEW);
+    let v = e.eval(callee, &None);
+    if !v.iter().any(|v| matches!(v, Val::Open(_))) {
+        return;
+    }
+    for v in v {
+        let Val::Open(f) = v else { continue };
+        let Some(calls) = callers.get(&f) else { continue };
+        for &(call, is_new) in calls.iter().take(24) {
+            e.restart(FEW);
+            let env = environment(e, &[Bind { func: f, call, is_new }]);
+            for v in e.eval(callee, &env) {
+                if let Val::Func(g, _) = v
+                    && !out.contains(&(g, at, false))
+                {
+                    out.push((g, at, false));
+                }
+            }
+        }
     }
 }
 
@@ -560,6 +618,7 @@ impl Finder<'_> {
         &self,
         e: &Eval,
         sink: At,
+        opaque: bool,
         binds: &mut Vec<Bind>,
         ways: &mut usize,
         out: &mut Vec<Found>,
@@ -567,9 +626,9 @@ impl Finder<'_> {
     ) {
         // a way that takes many steps counts for as many
         *ways += 1 + e.taken() / 1000;
-        let env = self.environment(e, binds);
+        let env = environment(e, binds);
         e.opens.borrow_mut().clear();
-        let requests = self.requests(e, sink, &env);
+        let requests = if opaque { self.opaque(e, sink, &env) } else { self.requests(e, sink, &env) };
         if requests.is_empty() {
             return;
         }
@@ -587,7 +646,7 @@ impl Finder<'_> {
                 }
                 e.restart(STEPS);
                 binds.push(Bind { func: f, call, is_new });
-                self.expand(e, sink, binds, ways, out, used);
+                self.expand(e, sink, opaque, binds, ways, out, used);
                 binds.pop();
             }
             return;
@@ -602,7 +661,7 @@ impl Finder<'_> {
             if r.bare || !shape.partial && partial.contains(&shape.path) {
                 continue;
             }
-            if r.guess && shape.partial {
+            if r.guess && shape.partial || opaque && shape.partial && r.methods.contains(&None) {
                 continue;
             }
             merge(&mut shape.query, &r.query);
@@ -619,44 +678,6 @@ impl Finder<'_> {
                 out.push(Found { shape: shape.clone(), method: m, at, body: r.body.clone(), from: r.url.clone() });
             }
         }
-    }
-
-    fn environment(&self, e: &Eval, binds: &[Bind]) -> Env {
-        let mut env: Env = None;
-        for b in binds.iter().rev() {
-            if b.is_new {
-                for v in e.eval(b.call, &env) {
-                    if let Val::Instance(i) = v {
-                        env = i.env.clone();
-                        break;
-                    }
-                }
-                continue;
-            }
-            let s = self.w.script(b.call);
-            let here = |id| At { file: b.call.file, id };
-            let Node::Call(callee, _) = s.node(b.call.id) else { continue };
-            let (target, skip) = match s.node(callee) {
-                Node::Member(o, n) if n == self.w.k.call => (o, 1),
-                _ => (callee, 0),
-            };
-            let mut fenv = None;
-            for v in e.eval(here(target), &env) {
-                if let Val::Func(f, up) = v
-                    && f == b.func
-                {
-                    fenv = up;
-                    break;
-                }
-            }
-            let mut this = None;
-            if let Node::Member(o, _) = s.node(target) {
-                this = e.eval(here(o), &env).iter().find_map(this_for);
-            }
-            let args = Args::Site { call: b.call, env: env.clone(), skip };
-            env = e.frame(b.func, args, this, fenv.or(env));
-        }
-        env
     }
 
     /// The base a value puts in front of what it is asked to send. `None` if
@@ -1144,14 +1165,14 @@ impl Finder<'_> {
 
     /// A call that names a request, of a function of the scripts that sends
     /// one in a way that is not read.
-    fn opaque(&self, e: &Eval, at: At, out: &mut Vec<Found>) {
+    fn opaque(&self, e: &Eval, at: At, env: &Env) -> Vec<Request> {
         let w = self.w;
         let s = w.script(at);
         let here = |id| At { file: at.file, id };
-        let Node::Call(callee, args) = s.node(at.id) else { return };
+        let Node::Call(callee, args) = s.node(at.id) else { return Vec::new() };
         let list = s.list(args);
         if list.is_empty() && !matches!(s.node(callee), Node::Member(_, n) if Method::verb(w.str(n)).is_some()) {
-            return;
+            return Vec::new();
         }
         let mut requests = Vec::new();
         let member = match s.node(callee) {
@@ -1164,7 +1185,7 @@ impl Finder<'_> {
         if let Some((o, name, verb)) = member {
             let made = e.made(here(o));
             if name == w.k.request
-                && let Some(Val::Str(t)) = e.given(at, 0, &None).and_then(|v| v.into_iter().next())
+                && let Some(Val::Str(t)) = e.given(at, 0, env).and_then(|v| v.into_iter().next())
                 && let Some(Part::Lit(a)) = t.first()
                 && document(w.str(*a))
             {
@@ -1176,13 +1197,18 @@ impl Finder<'_> {
                     }
                 }
             }
-            for v in e.eval(here(o), &None) {
+            for v in e.eval(here(o), env) {
                 if matches!(v, Val::Client(_) | Val::Str(_) | Val::Array(_) | Val::Unreadable) {
                     continue;
                 }
                 if let Some(c) = &made {
+                    // wretch(…).url(path).post(body)
+                    if let (true, Some(m), Base::Known(b)) = (c.whole, verb, &c.base) {
+                        requests.push(Request::new(b.clone(), smallvec![Some(m)]));
+                        continue;
+                    }
                     let base = self.base(e, &Val::Client(c.clone()), false).unwrap_or(Base::Unknown);
-                    self.sent(e, &mut requests, verb, &base, true, list, at, &None, verb.is_none());
+                    self.sent(e, &mut requests, verb, &base, true, list, at, env, verb.is_none());
                     continue;
                 }
                 let known = e.identity(&v).is_some_and(|i| self.evidence.contains(&i));
@@ -1203,10 +1229,10 @@ impl Finder<'_> {
                     _ => Base::None,
                 };
                 let client = known || base != Base::None;
-                self.sent(e, &mut requests, verb, &base, client, list, at, &None, verb.is_none());
+                self.sent(e, &mut requests, verb, &base, client, list, at, env, verb.is_none());
             }
         } else {
-            for f in e.eval(here(callee), &None) {
+            for f in e.eval(here(callee), env) {
                 if matches!(f, Val::Class(..) | Val::Str(_) | Val::Unreadable) {
                     continue;
                 }
@@ -1214,28 +1240,16 @@ impl Finder<'_> {
                 let known = e.identity(&f).is_some_and(|i| self.evidence.contains(&i));
                 if let Some(c) = e.made(here(callee)) {
                     let base = self.base(e, &Val::Client(c), false).unwrap_or(Base::Unknown);
-                    self.sent(e, &mut requests, None, &base, true, list, at, &None, true);
+                    self.sent(e, &mut requests, None, &base, true, list, at, env, true);
                 } else if known {
                     let base = self.base(e, &f, false).unwrap_or(Base::Unknown);
-                    self.sent(e, &mut requests, None, &base, true, list, at, &None, true);
+                    self.sent(e, &mut requests, None, &base, true, list, at, env, true);
                 } else if sends || matches!(f, Val::Object(_)) {
-                    self.described(e, &mut requests, callee, list, at, &None);
+                    self.described(e, &mut requests, callee, list, at, env);
                 }
             }
         }
-        for r in requests {
-            let Some(mut shape) = shape::route(w, &r.url) else { continue };
-            if r.bare {
-                continue;
-            }
-            merge(&mut shape.query, &r.query);
-            for m in r.methods {
-                if shape.partial && (m.is_none() || r.guess) {
-                    continue;
-                }
-                out.push(Found { shape: shape.clone(), method: m, at, body: r.body.clone(), from: r.url.clone() });
-            }
-        }
+        requests
     }
 
     /// The address a sum of names and strings makes, where no request was
@@ -1367,6 +1381,46 @@ impl Request {
         Self { url, methods, body: Vec::new(), query: Vec::new(), guess: false, bare: false }
     }
 }
+
+/// The environment of calls, each within the next.
+fn environment(e: &Eval, binds: &[Bind]) -> Env {
+    let mut env: Env = None;
+    for b in binds.iter().rev() {
+        if b.is_new {
+            for v in e.eval(b.call, &env) {
+                if let Val::Instance(i) = v {
+                    env = stack(&i.env, &env);
+                    break;
+                }
+            }
+            continue;
+        }
+        let s = e.w.script(b.call);
+        let here = |id| At { file: b.call.file, id };
+        let Node::Call(callee, _) = s.node(b.call.id) else { continue };
+        let (target, skip) = match s.node(callee) {
+            Node::Member(o, n) if n == e.w.k.call => (o, 1),
+            _ => (callee, 0),
+        };
+        let mut fenv = None;
+        for v in e.eval(here(target), &env) {
+            if let Val::Func(f, up) = v
+                && f == b.func
+            {
+                fenv = up;
+                break;
+            }
+        }
+        let mut this = None;
+        if let Node::Member(o, _) = s.node(target) {
+            this = e.eval(here(o), &env).iter().find_map(this_for);
+        }
+        let args = Args::Site { call: b.call, env: env.clone(), skip };
+        env = e.frame(b.func, args, this, stack(&fenv, &env));
+    }
+    env
+}
+
 
 /// Whether text is a GraphQL document.
 fn document(s: &str) -> bool {

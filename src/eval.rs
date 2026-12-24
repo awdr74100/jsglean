@@ -116,6 +116,8 @@ pub struct Client {
     pub base: Base,
     /// What it was made from: `axios` of `axios.create()`.
     pub from: Option<Atom>,
+    /// Its base is an address of its own: `client.url(path)`.
+    pub whole: bool,
 }
 
 /// What a client puts in front of an address.
@@ -127,7 +129,7 @@ pub enum Base {
 }
 
 /// The arguments a function was called with.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Args {
     /// Those of a call, read where the call is; `skip` for `f.call(this, …)`.
     Site { call: At, env: Env, skip: usize },
@@ -135,7 +137,7 @@ pub enum Args {
 }
 
 /// A call being read.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub func: At,
     pub args: Args,
@@ -1504,7 +1506,7 @@ impl<'w> Eval<'w> {
                             Base::None => Base::Known(t),
                             Base::Unknown => Base::Unknown,
                         };
-                        out.push(Val::Client(Rc::new(Client { base, ..(**c).clone() })));
+                        out.push(Val::Client(Rc::new(Client { base, whole: true, ..(**c).clone() })));
                     }
                     return Some(out);
                 }
@@ -1574,7 +1576,7 @@ impl<'w> Eval<'w> {
             [Val::Extern(n)] => Some(*n),
             _ => None,
         };
-        let make = |base| Some(Val::Client(Rc::new(Client { site: at, base, from })));
+        let make = |base| Some(Val::Client(Rc::new(Client { site: at, base, from, whole: false })));
         let Some(&first) = list.first() else {
             return if create { make(Base::None) } else { None };
         };
@@ -1750,6 +1752,15 @@ impl<'w> Eval<'w> {
             _ => return None,
         })
     }
+}
+
+/// Puts one environment inside another, unless it is already.
+pub fn stack(inner: &Env, outer: &Env) -> Env {
+    let (Some(f), Some(o)) = (inner, outer) else { return inner.clone().or_else(|| outer.clone()) };
+    if Rc::ptr_eq(f, o) {
+        return inner.clone();
+    }
+    Some(Rc::new(Frame { up: stack(&f.up, outer), ..(**f).clone() }))
 }
 
 /// Whether an object writes a member of a name itself.
