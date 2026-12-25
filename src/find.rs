@@ -479,7 +479,8 @@ pub(crate) fn fields(w: &World, e: &Eval, v: &[Val]) -> Vec<String> {
                     }
                 }
             }
-            // JSON.stringify(object), new URLSearchParams(object)
+            Val::Json(v) => out.extend(fields(w, e, v)),
+            // JSON.stringify(text), new URLSearchParams(object)
             Val::Result(at) => {
                 let s = w.script(*at);
                 let (Node::Call(c, l) | Node::New(c, l)) = s.node(at.id) else {
@@ -1547,7 +1548,7 @@ impl Finder<'_> {
                 Val::Open(_) if self.is_fetch_param(at.file, node) => {
                     self.fetched(e, &mut out, at, env);
                 }
-                Val::Func(..) | Val::Class(..) | Val::Unreadable | Val::Str(_) => {}
+                Val::Func(..) | Val::Class(..) | Val::Unreadable | Val::Str(_) | Val::Json(_) => {}
                 _ => self.described(e, &mut out, callee, list, at, env),
             }
         }
@@ -1887,6 +1888,16 @@ impl Finder<'_> {
         let w = self.w;
         let k = &w.k;
         let s = w.script(at);
+        // what writes, logs or keeps an object sends nothing
+        if let Node::Member(o, _) = s.node(callee)
+            && let Node::Global(o) = s.node(o)
+            && matches!(
+                w.str(o),
+                "JSON" | "console" | "Object" | "localStorage" | "sessionStorage"
+            )
+        {
+            return;
+        }
         let Some(first) = e.given(at, 0, env) else {
             return;
         };

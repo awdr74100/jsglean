@@ -1,0 +1,26 @@
+name: '🐛 Bug report'
+description: The command misbehaves (crash, hang, wrong flag behaviour)
+labels: ['bug']
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The exact command, and a public page or a script that shows it.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `jsglean -version`, and your OS
+    validations:
+      required: true

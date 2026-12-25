@@ -77,6 +77,9 @@ pub enum Val {
     /// Something the scripts do not define: a global, or part of a module that
     /// was not read.
     Extern(Atom),
+    /// What `JSON.stringify` makes of a value: a text, told by the members of
+    /// what it was, and no description of a request.
+    Json(Rc<Vals>),
     /// What a call that cannot be followed returns.
     Result(At),
     Client(Rc<Client>),
@@ -1711,6 +1714,15 @@ impl<'w> Eval<'w> {
         }
         if let Node::Member(o, name) = s.node(callee.id) {
             let objects = self.eval(here(o), env);
+            // an object made text is still told by its members, and is read
+            // here, where the parameters of a wrapper are known
+            if name == k.stringify
+                && matches!(objects[..], [Val::Extern(n)] if self.w.str(n) == "JSON")
+                && let Some(v) = arg(0)
+                && v.iter().any(|v| matches!(v, Val::Object(_) | Val::Open(_)))
+            {
+                return one(Val::Json(Rc::new(v)));
+            }
             // a client is told by the shape of the call that makes it
             if name == k.create || name == k.extend {
                 let made = self.client(at, list, env, &objects, true);

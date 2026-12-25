@@ -1,10 +1,9 @@
-//! Every case of the reference suite, and what is read of it.
+//! Every case, and what is read of it.
 //!
-//! `routes` and `partial` are what is expected. Where that is not what
-//! jsroutes v0.2.0 gave, `reference` holds what it was; the last cases were
-//! written for this program and have none. After a change that is
-//! meant to change them: `JSGLEAN_BLESS=1 cargo test --test conformance`, and
-//! read the difference.
+//! `routes` and `partial` are what is expected. `reference`, where a case has
+//! it, is what jsroutes v0.2.0 gave instead; nothing checks it. Parameter names
+//! are not held here: `tests/cli.rs` does. After a change that is meant to
+//! change routes: `just bless`, and read the difference.
 
 use std::fmt::Write as _;
 
@@ -78,8 +77,6 @@ fn cases_read_as_they_did() {
                 c.want.routes, c.want.partial, got.routes, got.partial
             );
         }
-        let reference = c.reference.take().unwrap_or(c.want);
-        c.reference = (reference != got).then_some(reference);
         c.want = got;
         let _ = writeln!(out, "{}", serde_json::to_string(&c).unwrap());
     }

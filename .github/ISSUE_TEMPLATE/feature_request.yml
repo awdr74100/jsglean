@@ -1,0 +1,11 @@
+name: '✨ Feature request'
+description: A bundler, client or pattern jsglean should follow, or a new option
+labels: ['enhancement']
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The code pattern or the use, with a short example. A pattern needs to be general - used by a bundler, a library or the language - not one app's.
+    validations:
+      required: true

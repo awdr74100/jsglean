@@ -1,0 +1,24 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "group:allNonMajor",
+    ":maintainLockFilesWeekly",
+    ":semanticCommitTypeAll(chore)",
+    ":semanticCommitScope(deps)"
+  ],
+  "minimumReleaseAge": "1 day",
+  "packageRules": [
+    {
+      "description": "A crate update ships in the binary: a fix, so that it is released.",
+      "matchManagers": ["cargo"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "oxc's crates are one release and only work together.",
+      "matchPackageNames": ["/^oxc_/"],
+      "groupName": "oxc"
+    }
+  ]
+}

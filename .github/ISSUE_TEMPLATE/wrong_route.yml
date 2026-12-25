@@ -1,0 +1,39 @@
+name: '🧭 Missed or wrong route'
+description: jsglean missed a route, or reported one the code does not call
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The most useful report is the smallest JavaScript that shows it. Remove
+        anything unrelated, and anything private.
+  - type: textarea
+    id: script
+    attributes:
+      label: Script
+      description: The smallest script, or scripts, that show the problem. Give each file's name if there is more than one.
+      render: js
+    validations:
+      required: true
+  - type: input
+    id: expected
+    attributes:
+      label: Expected route
+      placeholder: DELETE /api/v2/users/{x}
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual output
+      description: What `jsglean -f <files>` printed (or nothing).
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `jsglean -version`
+    validations:
+      required: true

@@ -1,23 +1,70 @@
 # jsglean
 
-Recovers the API a web front end really calls: whole path, method and parameter
-names, put together across modules and bundles. No browser, no scripts run, one
-binary. Made to be called by agents and scripts as well as by people.
+[![CI](https://github.com/awdr74100/jsglean/actions/workflows/ci.yml/badge.svg)](https://github.com/awdr74100/jsglean/actions/workflows/ci.yml)
+
+**Give it a URL. Get back the API the front end calls: whole path, method and
+parameters.**
+
+A web app's JavaScript knows every endpoint the app uses, including those behind
+pages you have not opened. But it hardly ever writes one down whole. The base is
+in one module, the method in another, the path in a third:
 
 ```js
 // config.js
 export const BASE = "/api/v2";
-// client.js
+
+// http.js
 import { BASE } from "./config.js";
-export const api = axios.create({ baseURL: BASE });
+const send = (method, path, body) =>
+  fetch(BASE + path, { method, body: JSON.stringify(body) });
+export const http = {
+  get: (path) => send("GET", path),
+  patch: (path, body) => send("PATCH", path, body),
+};
+
 // users.js
-import { api } from "./client.js";
-export const rename = (id, name) => api.patch("/users/" + id, { name });
+import { http } from "./http.js";
+export const load = (id) => http.get(`/users/${id}?expand=roles`);
+export const rename = (id, name) => http.patch("/users/" + id, { name });
 ```
 
-```console
-$ jsglean -f src -base https://app.example.com
-PATCH https://app.example.com/api/v2/users/{x}
+Search that for strings that look like paths and you get pieces. jsglean follows
+the code and gives you requests:
+
+| Searching for strings | jsglean |
+| --- | --- |
+| `/api/v2` | `GET /api/v2/users/{x}`, query `expand` |
+| `/users/` | `PATCH /api/v2/users/{x}`, body `name` |
+| `/users/${id}?expand=roles` | |
+
+It does the same after a bundler has renamed everything and split it into
+hundreds of files.
+
+## Why jsglean
+
+- **It follows the code.** Through imports, webpack and Turbopack modules,
+  wrappers, classes and clients such as axios, to where the request is sent.
+- **It finds code that has not loaded yet.** One URL is enough: it also fetches
+  the chunks the app would load on other pages.
+- **It says what it does not know.** A part that varies is `{x}`. A base only
+  known at run time is `{base}`. It leaves a route out sooner than guess.
+- **It is safe to point at a site you do not trust.** Scripts are read, never
+  run, in a separate process with a memory limit. There is no browser.
+- **It is quiet.** It fetches the page and its scripts with GET, at a limited
+  rate. It never calls the routes it finds.
+- **It is one binary**, with output made for programs.
+
+On 19 deployed open-source apps, scored against their own API documents, it
+found 2469 of 3803 documented routes with the right method. No front end calls
+every route its server has, so that is a floor and not a rate of success. Some
+rules were improved on these same apps, so expect less on others.
+
+## Install
+
+From source, with [Rust](https://rustup.rs) and a C compiler:
+
+```sh
+cargo install --locked --git https://github.com/awdr74100/jsglean
 ```
 
 ## Use
@@ -25,83 +72,54 @@ PATCH https://app.example.com/api/v2/users/{x}
 ```sh
 jsglean -u https://app.example.com                      # a page and every script it can load
 jsglean -f dist -base https://app.example.com           # a build on disk
-jsglean -u https://app.example.com -max-time 60s -jsonl # for an agent: bounded, a JSON object a line
-jsglean -u https://app.example.com -summary             # counts and path prefixes first
+jsglean -u https://app.example.com -H 'Cookie: sid=…'   # as a signed-in user
+cat pages.txt | jsglean -jsonl -o routes.jsonl          # many pages
 ```
 
-It sends GET requests for pages and scripts only, and never calls the routes it
-finds. Only read sites you are allowed to test.
+Only read sites you are allowed to test.
 
-A result that is not whole says so: exit status 1, a warning on standard error
-and, with `-jsonl`, a last object of kind `incomplete` with the reasons.
+| Flag | |
+| --- | --- |
+| `-jsonl` | a JSON object a line |
+| `-built` | only routes the code calls, without paths it merely mentions |
+| `-context` | the line, the column and the code of each call |
+| `-summary`, `-limit N` | counts and prefixes only; at most N routes |
+| `-max-time 60s` | stop then, with what was found |
+| `-max-memory 512M` | memory for reading scripts (default 2G) |
+| `-rate N`, `-max-requests N` | requests a second to a host (10), and for a page (500) |
+| `-scope origin\|site\|all` | where scripts may come from (default `site`) |
+| `-proxy URL` | an HTTP or SOCKS5 proxy |
 
-## Build
+`jsglean -h` lists them all.
+
+## For agents and scripts
 
 ```sh
-cargo build --release   # target/release/jsglean
-just check              # every gate a change must pass
+jsglean -u https://app.example.com -jsonl -built -silent -max-time 60s -limit 200
 ```
 
-`just check` needs just, typos-cli, cargo-deny, cargo-shear and cargo-nextest.
-
-## Flags
-
-```text
-jsglean finds the API routes a web app's JavaScript calls: whole path, method
-and parameter names, put together across modules and bundles. It reads scripts
-and never runs them, and asks a site for its pages and scripts only.
-
-Usage:
-  jsglean -u URL [flags]
-  jsglean -f PATH [-base URL] [flags]
-  cat pages.txt | jsglean [flags]
-
-Input:
-  -u URL             page to read; repeatable
-  -l FILE            file of pages, one a line; - is standard input
-  -f PATH            script, or a directory of them, to read from disk;
-                     repeatable; - is standard input
-  -base URL          with -f, the address routes are resolved against
-
-Output:
-  -jsonl             a JSON object a line: url, method, kind, source, page,
-                     query, body
-  -built             only routes the code calls, without paths it only mentions
-  -context           where each route is called: line, column and the code there
-  -limit N           print at most N routes, and say how many were left out
-  -summary           print counts and the most frequent path prefixes instead
-  -o FILE            write to FILE instead of standard output
-  -silent            no warnings on standard error
-
-Limits:
-  -max-time D        end after D, such as 60s, with what was found; 0 is no
-                     limit (default 0)
-  -max-memory SIZE   memory for reading scripts, such as 512M; 0 is no limit
-                     (default 2G)
-  -max-requests N    requests for a page, its scripts included (default 500)
-  -c N               pages fetched at once (default 10)
-  -rate N            requests a second to a host (default 10)
-  -timeout D         time for one request (default 10s)
-
-Requests:
-  -scope SCOPE       scripts fetched: origin, site (the registrable domain) or
-                     all (default site)
-  -H 'NAME: VALUE'   header sent to the page's site only; repeatable
-  -proxy URL         http, https, socks5 or socks5h proxy; the environment's
-                     otherwise
-  -insecure          accept any TLS certificate
-  -user-agent NAME   default jsglean and its version
-
-  -version           print the version
-  -h                 print this help
-
-A route is "built" when the code calls it, "partial" when it follows a base
-read at run time, written {base}, and "literal" when a script only mentions the
-path. {x} stands for a part that varies. With -jsonl, a last object of kind
-"incomplete" or "omitted" says what was not read or not printed.
-
-Exit status: 0 when everything was read, 1 when something was not, 2 for a
-wrong command line, 130 or 143 when interrupted.
+```json
+{"url":"https://app.example.com/api/v2/users/{x}","method":"PATCH","kind":"built","source":"https://app.example.com/assets/users.js","page":"https://app.example.com/","body":["name"]}
 ```
 
-How it works, what was measured and what it does not do: [SPEC.md](SPEC.md).
+- `kind` is how sure it is: `built`, the code calls it; `partial`, the same
+  behind a base that is not known; `literal`, a script only mentions the path.
+- A result that is not whole says so: exit status 1, and a last line such as
+  `{"kind":"incomplete","reasons":["…"]}`. Routes left out by `-limit` are
+  counted in `{"kind":"omitted","count":N}`.
+- The same input gives the same output, in the same order.
+- Exit status: 0 everything was read, 1 something was not, 2 wrong command line,
+  130 or 143 interrupted.
+
+## What it does not do
+
+- It reads the page you give it and does not follow links. Give it several
+  pages, or a crawler's output, for a site made of many.
+- It sees what the site sends you. A login page may load only the login's
+  scripts: pass a cookie with `-H`.
+- It cannot see APIs only the server calls.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md). Vulnerabilities: [SECURITY.md](SECURITY.md).
+MIT licensed.

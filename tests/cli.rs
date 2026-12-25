@@ -422,6 +422,32 @@ fn hostile_scripts_cost_only_themselves() {
 }
 
 #[test]
+fn parameters_are_named_through_wrappers() {
+    let js = r#"const send = (m, p, b) => fetch("/api" + p, {method: m, body: JSON.stringify(b)});
+        const http = {get: p => send("GET", p), patch: (p, b) => send("PATCH", p, b)};
+        http.get(`/users/${id}?expand=roles`); http.patch("/users/" + id, {name});
+        localStorage.setItem("/users/list", JSON.stringify({url: "/users/list", method: "POST"}));"#;
+    let out = feed(
+        &["-f", "-", "-base", "https://a.test", "-jsonl", "-built"],
+        js,
+    )
+    .0;
+    let lines: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert_eq!(
+        (&lines[0]["method"], &lines[0]["query"][0]),
+        (&"GET".into(), &"expand".into())
+    );
+    assert_eq!(
+        (&lines[1]["method"], &lines[1]["body"][0]),
+        (&"PATCH".into(), &"name".into())
+    );
+}
+
+#[test]
 fn scripts_come_from_standard_input_too() {
     assert_eq!(
         feed(

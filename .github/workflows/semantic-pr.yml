@@ -1,0 +1,53 @@
+name: Semantic PR
+
+# The PR title becomes the commit on main when a PR is squash-merged, and the
+# changelog and the version are read from those commits: the title is the
+# gate that keeps them right.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: semantic-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # No revert type: type a revert by its effect, so it lands in the
+          # section a reader looks in, with the right version bump.
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            test
+            ci
+            build
+            chore
+            style
+          # What part of jsglean a reader of the changelog sees change. See
+          # CONTRIBUTING.md for what each covers.
+          scopes: |
+            resolve
+            fetch
+            cli
+            deps
+            repo
+          requireScope: true
+          # A PR of one commit is squashed under that commit's message
+          # unless the repository uses the PR title: check both.
+          validateSingleCommit: true
+          subjectPattern: ^(?![A-Z]).+$
+          subjectPatternError: |
+            The subject "{subject}" in the title "{title}" starts with an
+            uppercase letter; the changelog capitalizes it when rendering.
