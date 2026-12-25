@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-description = "Finds the API routes a web app's JavaScript calls"
+description = "API recon for AI pentest agents: the requests a web app's front end can send, read from its JavaScript"
 publish = false
 
 [dependencies]
