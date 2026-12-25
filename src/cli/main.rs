@@ -324,7 +324,7 @@ fn pages(run: &Arc<Run>) -> io::Result<Outcomes> {
                 fs::File::open(f).map(|f| Box::new(io::BufReader::new(f)) as _),
             ),
         };
-        let failed = match from {
+        let failed = match from.and_then(narrow) {
             Err(e) => Some(e),
             Ok(from) => {
                 let mut failed = None;
@@ -497,7 +497,34 @@ fn read_file(p: &Path, lacks: &mut Vec<String>) -> io::Result<Source> {
             }
         ));
     }
-    let text =
-        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    Ok(Source { url, text })
+    Ok(Source { url, text: text(b) })
+}
+
+/// A file's text. UTF-16 is told by its mark: Windows PowerShell's `>` writes it.
+fn text(b: Vec<u8>) -> String {
+    let wide = |unit: fn([u8; 2]) -> u16| {
+        let units = b[2..].as_chunks::<2>().0.iter().map(|c| unit([c[0], c[1]]));
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    };
+    if b.starts_with(&[0xFF, 0xFE]) {
+        wide(u16::from_le_bytes)
+    } else if b.starts_with(&[0xFE, 0xFF]) {
+        wide(u16::from_be_bytes)
+    } else {
+        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+}
+
+/// A list as UTF-8. Only a UTF-16 one is read whole first: any other is taken
+/// line by line, as whatever writes it goes.
+fn narrow(mut from: Box<dyn BufRead>) -> io::Result<Box<dyn BufRead>> {
+    let start = from.fill_buf()?;
+    if !start.starts_with(&[0xFF, 0xFE]) && !start.starts_with(&[0xFE, 0xFF]) {
+        return Ok(from);
+    }
+    let mut b = Vec::new();
+    from.take(SCRIPT as u64).read_to_end(&mut b)?;
+    Ok(Box::new(io::Cursor::new(text(b))))
 }

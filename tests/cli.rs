@@ -535,3 +535,40 @@ fn wrong_lines_and_help_are_told_apart() {
     let (out, err, code) = run(&["-h"]);
     assert!(out.starts_with("jsglean finds") && err.is_empty() && code == 0);
 }
+
+/// What Windows PowerShell's `>` writes.
+#[test]
+fn wide_files_are_read() {
+    let dir = std::env::temp_dir().join(format!("jsglean-wide-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str, unit: fn(u16) -> [u8; 2]| {
+        let at = dir.join(name);
+        let wide = format!("\u{feff}{text}");
+        std::fs::write(&at, wide.encode_utf16().flat_map(unit).collect::<Vec<_>>()).unwrap();
+        at.to_str().unwrap().to_owned()
+    };
+    for unit in [u16::to_le_bytes, u16::to_be_bytes] {
+        let js = write("a.js", "fetch('/api/wide')\r\n", unit);
+        let (out, err, code) = run(&["-f", &js, "-base", "https://a.test"]);
+        assert_eq!(
+            (out.trim_end(), err.as_str(), code),
+            ("GET https://a.test/api/wide", "", 0)
+        );
+        let s = serve(|_| {
+            vec![(
+                "/",
+                200,
+                "Content-Type: text/html",
+                "<script>fetch('/listed')</script>".into(),
+            )]
+        });
+        let list = write(
+            "pages.txt",
+            &format!("# pages\r\nhttp://127.0.0.1:{}/\r\n", s.port),
+            unit,
+        );
+        let (out, err, code) = run(&["-l", &list]);
+        assert!(out.contains("/listed") && code == 0, "{out}{err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

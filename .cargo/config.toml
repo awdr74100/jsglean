@@ -1,0 +1,17 @@
+# What the binary needs of the machine it runs on. Here and not in a workflow,
+# so that a build at a desk is the build that ships. A RUSTFLAGS variable, even
+# an empty one, replaces every rustflags below: do not set it.
+
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = [
+  # The C runtime goes into the binary: without this, a machine that has no
+  # Visual C++ redistributable shows a missing-DLL dialog instead of running it.
+  # The crates that compile C (cc, cmake) read the same setting.
+  "-C", "target-feature=+crt-static",
+  # The main thread has 1 MiB on Windows and 8 MiB elsewhere: the same here.
+  "-C", "link-arg=/STACK:8388608",
+]
+
+# Static is the default for musl today; it is said to be changing.
+[target.'cfg(target_env = "musl")']
+rustflags = ["-C", "target-feature=+crt-static"]

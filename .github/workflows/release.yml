@@ -15,6 +15,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - .cargo/config.toml
+      - scripts/install.*
   workflow_dispatch:
 
 permissions: {}
@@ -49,8 +51,6 @@ jobs:
           - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     env:
       TARGET: ${{ matrix.target }}
-      # no Visual C++ runtime to install first
-      RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     defaults:
       run:
@@ -82,6 +82,14 @@ jobs:
           file "target/$TARGET/release/jsglean"
           docker run --rm -v "$PWD/target/$TARGET/release:/b:ro" alpine:3 /b/jsglean -version
           docker run --rm -v "$PWD/target/$TARGET/release:/b:ro" debian:oldoldstable-slim /b/jsglean -version
+
+      # .cargo/config.toml links the C runtime in: see that it took.
+      - name: Check that it needs no Visual C++ runtime
+        if: contains(matrix.target, 'windows')
+        run: |
+          if grep -aioE '(vcruntime|msvcp|api-ms-win-crt)[a-z0-9_-]*\.dll' "target/$TARGET/release/jsglean.exe"; then
+            echo "the C runtime is not linked in"; exit 1
+          fi
 
       - name: Pack
         run: |
