@@ -1,0 +1,16 @@
+# name	repository	commit	node image	build output	network of the build (none when empty)
+gothinkster_react-redux-realworld-example-app	https://github.com/gothinkster/react-redux-realworld-example-app	ee72eba4056392c95a27bc48d385d3f54ba38a18	node:10	build
+angelguzmaning_ts-redux-react-realworld-example-app	https://github.com/angelguzmaning/ts-redux-react-realworld-example-app	cb397562724ea7f53758d5511c220690b99fe2f5	node:16	build
+reck1ess_next-realworld-example-app	https://github.com/reck1ess/next-realworld-example-app	be9ef569bc395975d98c1973fac23ba9277797e7	node:14	.next
+gothinkster_angular-realworld-example-app	https://github.com/gothinkster/angular-realworld-example-app	a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c	node:22	dist/angular-conduit/browser	bridge
+gothinkster_vue-realworld-example-app	https://github.com/gothinkster/vue-realworld-example-app	d461064469586211b0d9c87457e47093e8e6116e	node:22	dist
+mutoe_vue3-realworld-example-app	https://github.com/mutoe/vue3-realworld-example-app	741c215ef0f674f90fcb03c5493a1b3a3a7f1b03	node:22	dist
+sveltejs_realworld	https://github.com/sveltejs/realworld	df796708040f5200ec572b28ab7f88ecee5794dd	node:22	.svelte-kit/output/client
+deysan_tanstack-start-realworld	https://github.com/deysan/tanstack-start-realworld	1af3991a1580dc597f78068e5fba3ce4fa8fe0a3	node:22	dist/client
+iancharlesdouglas_ng-realworld-ssr	https://github.com/iancharlesdouglas/ng-realworld-ssr	79841529d3814f73382b5b1524362c8fe96d4c1c	node:20	dist/ng-realworld-ssr/browser
+cjfff_realworld-remix	https://github.com/cjfff/realworld-remix	59cf71947386f4ffac13f95b5f0ef47237e36c4a	node:22	build/client
+joma1021_realworld-remix	https://github.com/joma1021/realworld-remix	3ebebf45cdcb4bec575ed68afeadd94ed5befa3c	node:22	build/client
+bogdan0083_nuxt3-realworld-app	https://github.com/bogdan0083/nuxt3-realworld-app	67ae3c71454ab544d975fe4283cb27e15ea50e34	node:20	.output/public
+phillipbaird_realworld-solidstart	https://github.com/phillipbaird/realworld-solidstart	08332bf568aeb48662bf3c77825bb08a9db3dc29	node:16	dist/public
+joma1021_realworld-qwik	https://github.com/joma1021/realworld-qwik	c828477dc92b890fc35b1d500d5ac74fec5708d8	node:22	.vercel/output/static
+joma1021_realworld-astro	https://github.com/joma1021/realworld-astro	3801a8b23ab5e89dae898128ebc15ffc9085b0bb	node:22	dist/client

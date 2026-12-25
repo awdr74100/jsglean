@@ -121,6 +121,20 @@ jsglean -u URL -jsonl -built -silent -max-time 60s -limit 200
 Exit status: `0` everything was read, `1` something was not, `2` wrong command
 line, `130` or `143` interrupted.
 
+## Benchmark
+
+26 open-source front ends, built for production, scored against the requests in
+their source:
+
+| | jsglean | [jsluice](https://github.com/BishopFox/jsluice) |
+| --- | --- | --- |
+| Paths found | **336 / 338** | 46 / 338 |
+| With the right method | **406 / 410** | 0 / 410 |
+| Wrong or unrelated results | **49** | 434 |
+
+The rules were tuned with these apps at hand, and jsluice does not aim to join
+URLs across files. Method, speed and how to reproduce: [bench](bench).
+
 ## Limits
 
 - Reads the pages you give it and does not follow links. Pair it with a crawler
@@ -131,4 +145,4 @@ line, `130` or `143` interrupted.
 ## License
 
 [MIT](LICENSE). Use it only on systems you are authorized to test.
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)

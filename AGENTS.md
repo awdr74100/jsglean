@@ -94,10 +94,10 @@ dropped: dropping it also ends the search through its callers.
 4. Remove your guard and see the second case fail. Put it back.
 5. `just check`.
 
-Real bundles show what small cases do not. The benchmarks (`bench/wrappers`,
-`bench/clients`, `bench/realworld`) are in the
-[jsroutes](https://github.com/awdr74100/jsroutes) repository and take another
-binary; no total there may drop. Say so if you could not run them.
+Real bundles show what small cases do not: run both benchmarks in
+[bench](bench/README.md). No total may drop and noise may not rise. They are
+built with Docker; say so if you could not run them. When a total changes, update
+the tables in `bench/README.md` and `README.md`.
 
 ## Boundaries
 

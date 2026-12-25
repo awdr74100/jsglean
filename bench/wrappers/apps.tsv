@@ -1,0 +1,12 @@
+# name	repository	commit	node image	directory	build output	install, with the network	build, with none
+iview-admin	https://github.com/iview/iview-admin	dd86e386a8542e8808a54ce7afeb713963c81d3c	node:14	.	dist	npm install --no-audit --no-fund --before=2022-05-10	npm run build
+pure-admin-thin	https://github.com/pure-admin/pure-admin-thin	f0ff132561ab684bb78379239adf29f9a38ac7f1	node:22	.	dist	corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile	corepack enable && pnpm run build
+light-blue-vue	https://github.com/flatlogic/light-blue-vue	dc5fcfae065da9cc54d502a6764bf266fbc09f1f	node:22	.	dist	npm install --no-audit --no-fund	npm run build
+react-18-redux-registration-login-example	https://github.com/cornflourblue/react-18-redux-registration-login-example	4953c75a13cc11fb26b01c0a76ade17578ef2d08	node:18	.	build	npm install --no-audit --no-fund	npm run build
+next-js-11-registration-login-example	https://github.com/cornflourblue/next-js-11-registration-login-example	46a98837f53618e90f57b0f84bef4cd68abab2d6	node:16	.	.next	npm install --no-audit --no-fund	npm run build
+commaai-connect	https://github.com/commaai/connect	f724a4e5b9b94aa1eaa58ff7a9a4765cac6c001b	oven/bun:1.3.14	.	dist	bun install --frozen-lockfile	bun run build:production
+spring-petclinic-angular	https://github.com/spring-petclinic/spring-petclinic-angular	9dad461e1539adc219d75fcaa3842c619ca9951c	node:24	.	dist	npm install --no-audit --no-fund	npm run build
+spring-petclinic-angular-6	https://github.com/spring-petclinic/spring-petclinic-angular	98e3c0ac1decf5a5293617eb0a54fb4c6a54fb4c	node:10	.	dist	yarn install --frozen-lockfile --ignore-scripts --non-interactive	yarn ng build --prod
+jhipster-sample-app-vuejs	https://github.com/jhipster/jhipster-sample-app-vuejs	6caaff2f4b4a32cc7504b302bb30ee9556a62079	node:24	.	target/classes/static	npm install --no-audit --no-fund	npm run webapp:build:prod
+pocketbase-ui	https://github.com/pocketbase/pocketbase	abb6bcd6deadb802c21c8f97b7dc7e414604de69	node:20	ui	dist	npm install --no-audit --no-fund	npm run build
+woodpecker-web	https://github.com/woodpecker-ci/woodpecker	393195aa81f0bbe23a1b76b31db6b6a01ebde318	node:24	web	dist	corepack enable && pnpm install --frozen-lockfile	corepack enable && pnpm run build
