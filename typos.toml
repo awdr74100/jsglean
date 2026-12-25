@@ -6,5 +6,9 @@ extend-ignore-re = [
 ]
 
 [files]
-# Scripts as bundlers and minifiers write them.
-extend-exclude = ["tests/fixtures/*.jsonl"]
+extend-exclude = [
+    # Scripts as bundlers and minifiers write them.
+    "tests/fixtures/*.jsonl",
+    # Written from commits, and full of their ids.
+    "CHANGELOG.md",
+]
