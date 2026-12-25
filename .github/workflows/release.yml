@@ -96,6 +96,34 @@ jobs:
             cp "target/$TARGET/release/jsglean" "$name/"
             tar czf "$name.tar.gz" -C "$name" jsglean LICENSE README.md
           fi
+
+      # The install scripts, on what was just packed: a good download installs
+      # and runs, a changed one is refused.
+      - name: Install it with the script
+        env:
+          JSGLEAN_DOWNLOAD: http://127.0.0.1:8123
+          JSGLEAN_INSTALL_DIR: ${{ github.workspace }}/installed
+        run: |
+          mkdir served
+          cp jsglean-*.tar.gz served/ 2>/dev/null || cp jsglean-*.zip served/
+          (cd served && { sha256sum jsglean-* || shasum -a 256 jsglean-*; } > ../sums && mv ../sums checksums.txt)
+          python3 -m http.server 8123 --bind 127.0.0.1 --directory served &
+          server=$!
+          trap 'kill $server' EXIT
+          sleep 3
+          install() {
+            if [ "$RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -ExecutionPolicy Bypass -Command 'Get-Content -Raw scripts/install.ps1 | iex'
+            else
+              sh < scripts/install.sh
+            fi
+          }
+          install
+          installed/jsglean -version
+          rm -r installed
+          for f in served/jsglean-*; do echo changed >> "$f"; done
+          if install; then echo "a changed download was installed"; exit 1; fi
+          test ! -e installed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jsglean-${{ matrix.target }}
