@@ -2,8 +2,8 @@
 
 jsglean recovers the API a web front end calls by reading its JavaScript: whole
 path, method and parameter names, followed across modules and bundles. It never
-runs a script and opens no browser. Its first user is an autonomous pentest agent
-that shells out to it, so the command line and its output are the product.
+runs a script and opens no browser. Security teams, their scanners and their AI
+agents shell out to it, so the command line and its output are the product.
 
 Talk to the maintainer in Traditional Chinese (Taiwan). Everything in the
 repository is English.
