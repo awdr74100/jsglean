@@ -8,6 +8,7 @@ use url::Url;
 pub const USAGE: &str = include_str!("usage.txt");
 
 #[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "one for each flag")]
 pub struct Args {
     pub pages: Vec<String>,
     pub list: Option<String>,
@@ -78,8 +79,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Ask, String> {
     let mut a = Args::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')).filter(|f| !f.is_empty()) else {
-            return Err(format!("unexpected argument {arg:?}: give a page with -u, a script with -f"));
+        let Some(flag) = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .filter(|f| !f.is_empty())
+        else {
+            return Err(format!(
+                "unexpected argument {arg:?}: give a page with -u, a script with -f"
+            ));
         };
         let (flag, given) = match flag.split_once('=') {
             Some((f, v)) => (f.to_owned(), Some(v.to_owned())),
@@ -104,7 +111,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Ask, String> {
             };
             continue;
         }
-        let mut value = || given.clone().or_else(|| args.next()).ok_or(format!("-{flag}: needs a value"));
+        let mut value = || {
+            given
+                .clone()
+                .or_else(|| args.next())
+                .ok_or(format!("-{flag}: needs a value"))
+        };
         let wrong = |want: &str| format!("-{flag}: want {want}");
         match flag.as_str() {
             "u" => a.pages.push(value()?),
@@ -125,11 +137,22 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Ask, String> {
                 let d = duration(&value()?).ok_or_else(|| wrong("a duration, such as 60s"))?;
                 a.max_time = Some(d).filter(|d| !d.is_zero());
             }
-            "max-memory" => a.max_memory = size(&value()?).ok_or_else(|| wrong("a size, such as 512M or 2G"))?,
-            "max-requests" => a.max_requests = number(&value()?, 100_000).ok_or_else(|| wrong("1 to 100000"))?,
-            "c" => a.workers = number(&value()?, 1000).ok_or_else(|| wrong("a number from 1 to 1000"))?,
+            "max-memory" => {
+                a.max_memory =
+                    size(&value()?).ok_or_else(|| wrong("a size, such as 512M or 2G"))?;
+            }
+            "max-requests" => {
+                a.max_requests = number(&value()?, 100_000).ok_or_else(|| wrong("1 to 100000"))?;
+            }
+            "c" => {
+                a.workers =
+                    number(&value()?, 1000).ok_or_else(|| wrong("a number from 1 to 1000"))?;
+            }
             "rate" => {
-                let r = value()?.parse().ok().filter(|r| (0.01..=10_000.0).contains(r));
+                let r = value()?
+                    .parse()
+                    .ok()
+                    .filter(|r| (0.01..=10_000.0).contains(r));
                 a.rate = r.ok_or_else(|| wrong("a number from 0.01 to 10000"))?;
             }
             "timeout" => {
@@ -143,12 +166,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Ask, String> {
             }
             "proxy" => {
                 let p = value()?;
-                let ok = Url::parse(&p)
-                    .ok()
-                    .filter(|u| matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") && u.has_host());
+                let ok = Url::parse(&p).ok().filter(|u| {
+                    matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") && u.has_host()
+                });
                 if ok.is_none() {
                     let told = Url::parse(&p).map_or("(not shown)".into(), |u| shown(&u));
-                    return Err(wrong(&format!("http://, https://, socks5:// or socks5h://host:port, got {told}")));
+                    return Err(wrong(&format!(
+                        "http://, https://, socks5:// or socks5h://host:port, got {told}"
+                    )));
                 }
                 a.proxy = Some(p);
             }
@@ -175,7 +200,10 @@ fn check(a: &Args) -> Result<(), String> {
     }
     if let Some(out) = &a.out
         && let Ok(o) = std::fs::canonicalize(out)
-        && a.list.iter().chain(&a.files).any(|i| std::fs::canonicalize(i).is_ok_and(|i| i == o))
+        && a.list
+            .iter()
+            .chain(&a.files)
+            .any(|i| std::fs::canonicalize(i).is_ok_and(|i| i == o))
     {
         return Err(format!("-o {} is read as input too", out.display()));
     }
@@ -189,14 +217,18 @@ fn valid_value(v: &str) -> bool {
 fn header(a: &mut Args, h: &str) -> Result<(), String> {
     let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     let parts = h.split_once(':').map(|(n, v)| (n.trim(), v.trim()));
-    let Some((name, value)) = parts.filter(|(n, v)| !n.is_empty() && n.bytes().all(token) && valid_value(v)) else {
+    let Some((name, value)) =
+        parts.filter(|(n, v)| !n.is_empty() && n.bytes().all(token) && valid_value(v))
+    else {
         // the argument is not repeated: it may hold a credential
         return Err("-H: want 'Name: value' with a valid name and value".into());
     };
     match name.to_ascii_lowercase().as_str() {
         "host" => a.host = Some(value.to_owned()),
         "accept-encoding" => {
-            return Err("-H: Accept-Encoding is set by jsglean, which decodes what it asks for".into());
+            return Err(
+                "-H: Accept-Encoding is set by jsglean, which decodes what it asks for".into(),
+            );
         }
         _ => a.headers.push((name.to_owned(), value.to_owned())),
     }
@@ -209,7 +241,11 @@ fn number(s: &str, most: usize) -> Option<usize> {
 
 /// `90s`, `1m30s`, `500ms`; a bare number is seconds.
 fn duration(s: &str) -> Option<Duration> {
-    let seconds = |v: f64| Duration::try_from_secs_f64(v).ok().filter(|d| d.as_secs() < 1 << 31);
+    let seconds = |v: f64| {
+        Duration::try_from_secs_f64(v)
+            .ok()
+            .filter(|d| d.as_secs() < 1 << 31)
+    };
     if let Ok(v) = s.parse::<f64>() {
         return seconds(v);
     }
@@ -219,7 +255,9 @@ fn duration(s: &str) -> Option<Duration> {
         let n = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
         let v: f64 = rest[..n].parse().ok()?;
         rest = &rest[n..];
-        let end = rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len());
+        let end = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
         total += v * match &rest[..end] {
             "ms" => 0.001,
             "s" => 1.0,
@@ -235,14 +273,25 @@ fn duration(s: &str) -> Option<Duration> {
 /// `512M`, `2G`, `1.5GiB`; a bare number is bytes.
 fn size(s: &str) -> Option<usize> {
     let s = s.trim().to_ascii_lowercase();
-    let s = s.strip_suffix("ib").or_else(|| s.strip_suffix('b')).unwrap_or(&s);
+    let s = s
+        .strip_suffix("ib")
+        .or_else(|| s.strip_suffix('b'))
+        .unwrap_or(&s);
     let (digits, unit) = match s.as_bytes().last()? {
         b'k' => (&s[..s.len() - 1], 10),
         b'm' => (&s[..s.len() - 1], 20),
         b'g' => (&s[..s.len() - 1], 30),
         _ => (s, 0),
     };
-    let v = digits.parse::<f64>().ok().filter(|v| (0.0..1e15).contains(v))?;
+    let v = digits
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..1e15).contains(v))?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "not negative, and past the largest size it is the largest"
+    )]
     Some((v * f64::from(1u32 << unit)) as usize)
 }
 
@@ -259,7 +308,10 @@ mod tests {
         assert_eq!(duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(duration("2"), Some(Duration::from_secs(2)));
-        assert_eq!(["", "s", "-1s", "1x", "nan", "1e30"].map(duration), [None; 6]);
+        assert_eq!(
+            ["", "s", "-1s", "1x", "nan", "1e30"].map(duration),
+            [None; 6]
+        );
         assert_eq!(
             (size("512M"), size("1.5GiB"), size("0"), size("x")),
             (Some(512 << 20), Some(3 << 29), Some(0), None)
@@ -288,8 +340,16 @@ mod tests {
 
     #[test]
     fn flags_take_values_both_ways() {
-        let Ok(Ask::Run(a)) = run("--rate=5 -jsonl -built=false -H Host:a.test -H X-A:b") else { panic!() };
-        assert!(a.rate == 5.0 && a.jsonl && !a.built && a.host.as_deref() == Some("a.test") && a.headers.len() == 1);
+        let Ok(Ask::Run(a)) = run("--rate=5 -jsonl -built=false -H Host:a.test -H X-A:b") else {
+            panic!()
+        };
+        assert!(
+            (a.rate - 5.0).abs() < f64::EPSILON
+                && a.jsonl
+                && !a.built
+                && a.host.as_deref() == Some("a.test")
+                && a.headers.len() == 1
+        );
     }
 
     #[test]

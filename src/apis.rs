@@ -80,7 +80,13 @@ impl<'w, 'e> Apis<'w, 'e> {
     fn call(&self, at: At) -> Option<(At, &'w [Id])> {
         let s = self.w.script(at);
         match s.node(at.id) {
-            Node::Call(c, l) | Node::New(c, l) => Some((At { file: at.file, id: c }, s.list(l))),
+            Node::Call(c, l) | Node::New(c, l) => Some((
+                At {
+                    file: at.file,
+                    id: c,
+                },
+                s.list(l),
+            )),
             _ => None,
         }
     }
@@ -89,32 +95,74 @@ impl<'w, 'e> Apis<'w, 'e> {
     fn prop(&self, at: At, name: Option<Atom>) -> Option<At> {
         let name = name?;
         let s = self.w.script(at);
-        let Node::Object(l) = s.node(at.id) else { return None };
-        let p = s.entries(l).iter().rev().find(|p| p.key == name && matches!(p.kind, PropKind::Value))?;
-        Some(At { file: at.file, id: p.value })
+        let Node::Object(l) = s.node(at.id) else {
+            return None;
+        };
+        let p = s
+            .entries(l)
+            .iter()
+            .rev()
+            .find(|p| p.key == name && matches!(p.kind, PropKind::Value))?;
+        Some(At {
+            file: at.file,
+            id: p.value,
+        })
     }
 
     /// The object literal a call is given first.
     fn options(&self, at: At) -> Option<At> {
         let (_, args) = self.call(at)?;
-        let first = self.e.trace(At { file: at.file, id: *args.first()? });
+        let first = self.e.trace(At {
+            file: at.file,
+            id: *args.first()?,
+        });
         matches!(self.w.node(first), Node::Object(_)).then_some(first)
     }
 
     /// What a function returns, read with nothing known of its arguments.
     fn returned(&self, f: At) -> Vals {
-        let Node::Fn(id) = self.w.node(f) else { return Vals::new() };
+        let Node::Fn(id) = self.w.node(f) else {
+            return Vals::new();
+        };
         let func = At { file: f.file, id };
         let args = (0..4).map(|_| smallvec![Val::Unknown]).collect();
         let env = self.e.frame(func, Args::Given(args), None, None);
         let returns = &self.w.func(func).returns;
-        returns.iter().flat_map(|&r| self.e.eval(At { file: f.file, id: r }, &env)).collect()
+        returns
+            .iter()
+            .flat_map(|&r| {
+                self.e.eval(
+                    At {
+                        file: f.file,
+                        id: r,
+                    },
+                    &env,
+                )
+            })
+            .collect()
     }
 
-    fn found(&self, out: &mut Vec<Found>, at: At, base: &Base, path: &Text, method: Method) -> bool {
-        let Some(url) = shape::join(self.w, base, path) else { return false };
-        let Some(shape) = shape::route(self.w, &url) else { return false };
-        out.push(Found { shape, method: Some(method), at, body: Vec::new(), from: url });
+    fn found(
+        &self,
+        out: &mut Vec<Found>,
+        at: At,
+        base: &Base,
+        path: &Text,
+        method: Method,
+    ) -> bool {
+        let Some(url) = shape::join(self.w, base, path) else {
+            return false;
+        };
+        let Some(shape) = shape::route(self.w, &url) else {
+            return false;
+        };
+        out.push(Found {
+            shape,
+            method: Some(method),
+            at,
+            body: Vec::new(),
+            from: url,
+        });
         true
     }
 
@@ -123,19 +171,34 @@ impl<'w, 'e> Apis<'w, 'e> {
     /// `createApi({baseQuery, endpoints: b => ({name: b.query({query})})})`,
     /// and `api.injectEndpoints({endpoints})`.
     fn endpoints(&self, at: At, out: &mut Vec<Found>) {
-        let Some(options) = self.options(at) else { return };
-        let Some(endpoints) = self.prop(options, self.endpoints) else { return };
-        let Some(base) = self.definition(at) else { return };
+        let Some(options) = self.options(at) else {
+            return;
+        };
+        let Some(endpoints) = self.prop(options, self.endpoints) else {
+            return;
+        };
+        let Some(base) = self.definition(at) else {
+            return;
+        };
         let made = self.e.trace(endpoints);
-        let Node::Fn(f) = self.w.node(made) else { return };
+        let Node::Fn(f) = self.w.node(made) else {
+            return;
+        };
         let s = self.w.script(made);
         for &r in &s.funcs[f as usize].returns {
             let Node::Object(l) = s.node(r) else { continue };
             for p in s.entries(l) {
                 // b.query({query: arg => address or request})
-                let site = At { file: made.file, id: p.value };
-                let Some(options) = self.options(site) else { continue };
-                let Some(query) = self.prop(options, self.query) else { continue };
+                let site = At {
+                    file: made.file,
+                    id: p.value,
+                };
+                let Some(options) = self.options(site) else {
+                    continue;
+                };
+                let Some(query) = self.prop(options, self.query) else {
+                    continue;
+                };
                 for v in self.returned(self.e.trace(query)) {
                     self.request(site, &base, &v, out);
                 }
@@ -181,8 +244,13 @@ impl<'w, 'e> Apis<'w, 'e> {
                 return Some(self.base_of(q, 0));
             }
             let (callee, _) = self.call(at)?;
-            let Node::Member(o, _) = self.w.node(callee) else { return None };
-            at = self.e.trace(At { file: at.file, id: o });
+            let Node::Member(o, _) = self.w.node(callee) else {
+                return None;
+            };
+            at = self.e.trace(At {
+                file: at.file,
+                id: o,
+            });
         }
         None
     }
@@ -209,11 +277,19 @@ impl<'w, 'e> Apis<'w, 'e> {
             // async (args, api, extra) => { await inner(args, api, extra) }
             let s = self.w.script(at);
             for site in s.sites.iter().filter(|x| x.func == f) {
-                let Node::Call(c, _) = s.node(site.node) else { continue };
+                let Node::Call(c, _) = s.node(site.node) else {
+                    continue;
+                };
                 if !matches!(s.node(c), Node::Ref(_)) {
                     continue;
                 }
-                let base = self.base_of(At { file: at.file, id: c }, deep + 1);
+                let base = self.base_of(
+                    At {
+                        file: at.file,
+                        id: c,
+                    },
+                    deep + 1,
+                );
                 if base != Base::Unknown {
                     return base;
                 }
@@ -227,7 +303,9 @@ impl<'w, 'e> Apis<'w, 'e> {
     /// The addresses in the `links` a client is made with.
     fn linked(&self, at: At) -> Vec<Text> {
         let mut out = Vec::new();
-        let Some(options) = self.options(at) else { return out };
+        let Some(options) = self.options(at) else {
+            return out;
+        };
         if let Some(l) = self.prop(options, self.links) {
             self.addresses(l, &mut out, 0);
         }
@@ -242,8 +320,14 @@ impl<'w, 'e> Apis<'w, 'e> {
         let s = self.w.script(at);
         let here = |id| At { file: at.file, id };
         match s.node(at.id) {
-            Node::Array(l) => s.list(l).iter().for_each(|&i| self.addresses(here(i), out, deep + 1)),
-            Node::Call(_, l) => s.list(l).iter().for_each(|&i| self.addresses(here(i), out, deep + 1)),
+            Node::Array(l) => s
+                .list(l)
+                .iter()
+                .for_each(|&i| self.addresses(here(i), out, deep + 1)),
+            Node::Call(_, l) => s
+                .list(l)
+                .iter()
+                .for_each(|&i| self.addresses(here(i), out, deep + 1)),
             Node::Object(l) => {
                 if let Some(u) = self.prop(at, Some(self.w.k.url)) {
                     for v in self.e.eval(u, &None) {
@@ -255,7 +339,11 @@ impl<'w, 'e> Apis<'w, 'e> {
                     }
                     return;
                 }
-                for p in s.entries(l).iter().filter(|p| matches!(p.kind, PropKind::Value)) {
+                for p in s
+                    .entries(l)
+                    .iter()
+                    .filter(|p| matches!(p.kind, PropKind::Value))
+                {
                     self.addresses(here(p.value), out, deep + 1);
                 }
             }
@@ -265,12 +353,18 @@ impl<'w, 'e> Apis<'w, 'e> {
 
     fn procedure(&self, at: At, links: &FxHashMap<At, Vec<Text>>, out: &mut Vec<Found>) {
         let s = self.w.script(at);
-        let Node::Call(callee, _) = s.node(at.id) else { return };
-        let Node::Member(mut o, name) = s.node(callee) else { return };
+        let Node::Call(callee, _) = s.node(at.id) else {
+            return;
+        };
+        let Node::Member(mut o, name) = s.node(callee) else {
+            return;
+        };
         let (method, hook) = match self.w.str(name) {
             "query" | "subscribe" => (Method::Get, false),
             "mutate" => (Method::Post, false),
-            "useQuery" | "useInfiniteQuery" | "useSuspenseQuery" | "useSubscription" => (Method::Get, true),
+            "useQuery" | "useInfiniteQuery" | "useSuspenseQuery" | "useSubscription" => {
+                (Method::Get, true)
+            }
             "useMutation" => (Method::Post, true),
             _ => return,
         };
@@ -282,13 +376,20 @@ impl<'w, 'e> Apis<'w, 'e> {
             o = inner;
         }
         names.reverse();
-        let root = self.e.trace(At { file: at.file, id: o });
+        let root = self.e.trace(At {
+            file: at.file,
+            id: o,
+        });
         let urls = match links.get(&root) {
             Some(u) => u,
             // hooks are made apart from the client whose links they use
-            None if hook && names.len() > 1 && links.len() == 1 && Some(names[0]) != self.endpoints => {
-                match self.call(root) {
-                    Some((_, [])) => links.values().next().expect("one client"),
+            None if hook
+                && names.len() > 1
+                && links.len() == 1
+                && Some(names[0]) != self.endpoints =>
+            {
+                match (self.call(root), links.values().next()) {
+                    (Some((_, [])), Some(only)) => only,
                     _ => return,
                 }
             }
@@ -312,7 +413,9 @@ impl<'w, 'e> Apis<'w, 'e> {
     // GraphQL: one address, asked with POST.
 
     fn graph(&self, at: At, out: &mut Vec<Found>) {
-        let Some((_, args)) = self.call(at) else { return };
+        let Some((_, args)) = self.call(at) else {
+            return;
+        };
         let post = |out: &mut Vec<Found>, v: At| {
             for v in self.e.eval(v, &None) {
                 if let Val::Str(t) = v {
@@ -322,7 +425,10 @@ impl<'w, 'e> Apis<'w, 'e> {
         };
         // new GraphQLClient("https://…/graphql")
         if let (Node::New(..), Some(&a)) = (self.w.node(at), args.first()) {
-            let a = At { file: at.file, id: a };
+            let a = At {
+                file: at.file,
+                id: a,
+            };
             if let [Val::Str(t)] = &self.e.eval(a, &None)[..]
                 && let Some(Part::Lit(l)) = t.last()
                 && self.w.str(*l).ends_with("/graphql")
@@ -363,16 +469,29 @@ impl<'w, 'e> Apis<'w, 'e> {
     /// operation, for one function that puts the base in front and sends it.
     fn described(&self, out: &mut Vec<Found>) {
         let k = &self.w.k;
-        let Some(options) = self.w.names.get("options") else { return };
+        let Some(options) = self.w.names.get("options") else {
+            return;
+        };
         for (file, s) in self.w.scripts.iter().enumerate() {
             for (id, n) in s.nodes.iter().enumerate() {
                 let Node::Object(l) = *n else { continue };
-                let given = |name| s.entries(l).iter().any(|p| p.key == name && matches!(p.kind, PropKind::Value));
+                let given = |name| {
+                    s.entries(l)
+                        .iter()
+                        .any(|p| p.key == name && matches!(p.kind, PropKind::Value))
+                };
                 if l.len != 2 || !given(k.url) || !given(options) {
                     continue;
                 }
-                let at = At { file: file as u32, id: id as Id };
-                let (Some(url), Some(o)) = (self.prop(at, Some(k.url)), self.prop(at, Some(options))) else { continue };
+                let at = At {
+                    file: index(file),
+                    id: index(id),
+                };
+                let (Some(url), Some(o)) =
+                    (self.prop(at, Some(k.url)), self.prop(at, Some(options)))
+                else {
+                    continue;
+                };
                 self.e.restart(FEW);
                 let method = self.e.eval(o, &None).iter().find_map(|v| match v {
                     Val::Object(o) => self.e.lookup(o, k.method).iter().find_map(|v| match v {
@@ -398,16 +517,29 @@ impl<'w, 'e> Apis<'w, 'e> {
 
     /// `h("form", {method: "post", action: "/path"})`.
     fn element(&self, at: At, out: &mut Vec<Found>) {
-        let Node::Call(_, l) = self.w.node(at) else { return };
-        let [_, props, ..] = self.w.script(at).list(l) else { return };
-        let props = At { file: at.file, id: *props };
-        let (Some(action), Some(method)) = (self.prop(props, self.action), self.prop(props, Some(self.w.k.method)))
-        else {
+        let Node::Call(_, l) = self.w.node(at) else {
             return;
         };
-        let [Val::Str(m)] = &self.e.eval(method, &None)[..] else { return };
+        let [_, props, ..] = self.w.script(at).list(l) else {
+            return;
+        };
+        let props = At {
+            file: at.file,
+            id: *props,
+        };
+        let (Some(action), Some(method)) = (
+            self.prop(props, self.action),
+            self.prop(props, Some(self.w.k.method)),
+        ) else {
+            return;
+        };
+        let [Val::Str(m)] = &self.e.eval(method, &None)[..] else {
+            return;
+        };
         let [Part::Lit(m)] = m[..] else { return };
-        let Some(m) = Method::parse(self.w.str(m)) else { return };
+        let Some(m) = Method::parse(self.w.str(m)) else {
+            return;
+        };
         for v in self.e.eval(action, &None) {
             if let Val::Str(t) = v {
                 self.found(out, at, &Base::None, &t, m);
@@ -420,13 +552,24 @@ impl<'w, 'e> Apis<'w, 'e> {
     fn markup(&self, out: &mut Vec<Found>) {
         for (file, s) in self.w.scripts.iter().enumerate() {
             for (id, n) in s.nodes.iter().enumerate() {
-                let at = At { file: file as u32, id: id as Id };
+                let at = At {
+                    file: index(file),
+                    id: index(id),
+                };
                 match *n {
                     Node::Str(a) if self.w.str(a).contains("<form") => {
                         for (action, method) in forms(self.w.str(a)) {
-                            let Some(shape) = shape::path(action) else { continue };
+                            let Some(shape) = shape::path(action) else {
+                                continue;
+                            };
                             let method = Some(method);
-                            out.push(Found { shape, method, at, body: Vec::new(), from: smallvec![Part::Lit(a)] });
+                            out.push(Found {
+                                shape,
+                                method,
+                                at,
+                                body: Vec::new(),
+                                from: smallvec![Part::Lit(a)],
+                            });
                         }
                     }
                     Node::Array(l) if l.len >= 4 => {
@@ -456,12 +599,18 @@ impl<'w, 'e> Apis<'w, 'e> {
 fn forms(html: &str) -> Vec<(&str, Method)> {
     let mut out = Vec::new();
     for tag in html.split("<form").skip(1) {
-        let Some(mut rest) = tag.starts_with(|c: char| c.is_ascii_whitespace()).then_some(tag) else { continue };
+        let Some(mut rest) = tag
+            .starts_with(|c: char| c.is_ascii_whitespace())
+            .then_some(tag)
+        else {
+            continue;
+        };
         let (mut action, mut method) = (None, Method::Get);
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-            let end =
-                rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/')).unwrap_or(rest.len());
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/'))
+                .unwrap_or(rest.len());
             if end == 0 {
                 break;
             }
@@ -477,7 +626,11 @@ fn forms(html: &str) -> Vec<(&str, Method)> {
                     Some(v) => v,
                     None => break,
                 },
-                _ => value.split_at(value.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(value.len())),
+                _ => value.split_at(
+                    value
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .unwrap_or(value.len()),
+                ),
             };
             if name.eq_ignore_ascii_case("action") {
                 action = Some(value);
@@ -497,7 +650,9 @@ mod tests {
 
     #[test]
     fn forms_tell_their_action_and_method() {
-        let got = forms("<form class=\"x\" method=post action='/a/b'><input></form><form action=\"/s\"></form>");
+        let got = forms(
+            "<form class=\"x\" method=post action='/a/b'><input></form><form action=\"/s\"></form>",
+        );
         assert_eq!(got, [("/a/b", Method::Post), ("/s", Method::Get)]);
         assert_eq!(forms("<formula action='/x'>"), []);
         assert_eq!(forms("<form action='/x"), []);

@@ -11,6 +11,8 @@ use std::borrow::Cow;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::ir::index;
+
 /// Names and ids read from one script, at most.
 const MANY: usize = 10_000;
 /// Tokens read from one script, at most.
@@ -40,7 +42,12 @@ struct Token {
 }
 
 const NO: u32 = u32::MAX;
-const NOTHING: Token = Token { start: 0, end: 0, kind: Kind::None, pair: NO };
+const NOTHING: Token = Token {
+    start: 0,
+    end: 0,
+    kind: Kind::None,
+    pair: NO,
+};
 
 struct Tokens<'s> {
     text: &'s str,
@@ -75,7 +82,10 @@ fn before_regex(name: &str) -> bool {
 impl<'s> Tokens<'s> {
     fn read(text: &'s str) -> Self {
         let b = text.as_bytes();
-        let mut t = Self { text, all: Vec::with_capacity(b.len().min(TOKENS * 4) / 4) };
+        let mut t = Self {
+            text,
+            all: Vec::with_capacity(b.len().min(TOKENS * 4) / 4),
+        };
         let mut open: Vec<u32> = Vec::new();
         // templates being read, by the brackets open at their `${`
         let mut templates: Vec<usize> = Vec::new();
@@ -122,12 +132,12 @@ impl<'s> Tokens<'s> {
                     i = end + if hole { 2 } else { 1 };
                 }
                 b'(' | b'[' | b'{' => {
-                    open.push(t.all.len() as u32);
+                    open.push(index(t.all.len()));
                     t.push(i, i + 1, Kind::Mark(c));
                     i += 1;
                 }
                 b')' | b']' | b'}' => {
-                    let at = t.all.len() as u32;
+                    let at = index(t.all.len());
                     t.push(i, i + 1, Kind::Mark(c));
                     if let Some(o) = open.pop() {
                         t.all[o as usize].pair = at;
@@ -159,8 +169,14 @@ impl<'s> Tokens<'s> {
                 }
                 _ => {
                     // ++, +=, == and === are none of the marks looked for
-                    let same = b[i..].iter().take(3).take_while(|&&x| x == c || x == b'=').count();
-                    if same > 1 && matches!(c, b'+' | b'=' | b'-' | b'!' | b'<' | b'>' | b'*' | b'&') {
+                    let same = b[i..]
+                        .iter()
+                        .take(3)
+                        .take_while(|&&x| x == c || x == b'=')
+                        .count();
+                    if same > 1
+                        && matches!(c, b'+' | b'=' | b'-' | b'!' | b'<' | b'>' | b'*' | b'&')
+                    {
                         t.push(i, i + same, Kind::None);
                         i += same;
                     } else {
@@ -175,7 +191,12 @@ impl<'s> Tokens<'s> {
 
     fn push(&mut self, start: usize, end: usize, kind: Kind) {
         let end = end.min(self.text.len());
-        self.all.push(Token { start: start.min(end) as u32, end: end as u32, kind, pair: NO });
+        self.all.push(Token {
+            start: index(start.min(end)),
+            end: index(end),
+            kind,
+            pair: NO,
+        });
     }
 
     fn regex_next(&self) -> bool {
@@ -324,7 +345,11 @@ impl Loads {
     pub fn read(source: &str) -> Self {
         let t = Tokens::read(source);
         let mut l = Self::default();
-        let (mut files, mut ids, mut imports) = (FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
+        let (mut files, mut ids, mut imports) = (
+            FxHashSet::default(),
+            FxHashSet::default(),
+            FxHashSet::default(),
+        );
         let plus = Kind::Mark(b'+');
         for (i, &x) in t.all.iter().enumerate() {
             match x.kind {
@@ -378,7 +403,10 @@ impl Loads {
                         && t.at(i + 2).kind == Kind::Text
                         && t.at(i + 3).kind != plus =>
                 {
-                    l.public.insert(t.raw(t.back(i, 2)).to_owned(), t.text(t.at(i + 2)).into_owned());
+                    l.public.insert(
+                        t.raw(t.back(i, 2)).to_owned(),
+                        t.text(t.at(i + 2)).into_owned(),
+                    );
                 }
                 _ => {}
             }
@@ -419,7 +447,10 @@ impl Loads {
             let maps: Vec<FxHashMap<&str, &str>> = chain
                 .iter()
                 .map(|p| match p {
-                    Piece::Map { entries, .. } => entries.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+                    Piece::Map { entries, .. } => entries
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect(),
                     _ => FxHashMap::default(),
                 })
                 .collect();
@@ -487,6 +518,10 @@ fn imports_here(t: &Tokens, i: usize) -> bool {
         && matches!(t.at(i + 1).kind, Kind::Mark(b')' | b','))
 }
 
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "an address is case-sensitive"
+)]
 fn is_script(s: &str) -> bool {
     let s = s.split('?').next().unwrap_or_default();
     s.ends_with(".js") || s.ends_with(".mjs")
@@ -498,13 +533,20 @@ fn served(s: &str) -> bool {
         return false;
     }
     let (path, query) = s.split_once('?').unwrap_or((s, ""));
-    let rest = path.strip_prefix("https://").or_else(|| path.strip_prefix("http://")).unwrap_or(path);
+    let rest = path
+        .strip_prefix("https://")
+        .or_else(|| path.strip_prefix("http://"))
+        .unwrap_or(path);
     let file = path.rsplit('/').next().unwrap_or_default();
     !file.starts_with('.')
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.~@%+[]/:".contains(&b))
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.~@%+[]/:".contains(&b))
         && (rest.len() != path.len() || !path.contains(':'))
         && !rest.contains("//")
-        && !query.bytes().any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'')
+        && !query
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'')
 }
 
 /// The scripts a string is, or names as JSON inside it.
@@ -553,7 +595,8 @@ fn piece(t: &Tokens, i: usize) -> Option<(Piece, usize)> {
         Kind::Text => Some((Piece::Text(t.text(x).into_owned()), i)),
         Kind::Name if t.back(i, 1).kind == Kind::Mark(b'.') => {
             let of = t.back(i, 2);
-            (t.raw(x) == "p" && of.kind == Kind::Name).then(|| (Piece::Public(t.raw(of).to_owned()), i - 2))
+            (t.raw(x) == "p" && of.kind == Kind::Name)
+                .then(|| (Piece::Public(t.raw(of).to_owned()), i - 2))
         }
         Kind::Name if !before_regex(t.raw(x)) => Some((Piece::Id(t.raw(x).to_owned()), i)),
         Kind::Mark(b']') => lookup(t, i),
@@ -568,9 +611,18 @@ fn piece(t: &Tokens, i: usize) -> Option<(Piece, usize)> {
                 return None;
             }
             let (p, start) = lookup(t, i - 3)?;
-            let Piece::Map { entries, index, .. } = p else { return None };
+            let Piece::Map { entries, index, .. } = p else {
+                return None;
+            };
             let or_id = t.raw(id) == index;
-            (start == open as usize + 1).then_some((Piece::Map { entries, index, or_id }, open as usize))
+            (start == open as usize + 1).then_some((
+                Piece::Map {
+                    entries,
+                    index,
+                    or_id,
+                },
+                open as usize,
+            ))
         }
         _ => None,
     }
@@ -580,7 +632,8 @@ fn piece(t: &Tokens, i: usize) -> Option<(Piece, usize)> {
 fn lookup(t: &Tokens, i: usize) -> Option<(Piece, usize)> {
     let x = t.at(i);
     let open = x.pair as usize;
-    if x.kind != Kind::Mark(b']') || x.pair == NO || open + 2 != i || t.at(i - 1).kind != Kind::Name {
+    if x.kind != Kind::Mark(b']') || x.pair == NO || open + 2 != i || t.at(i - 1).kind != Kind::Name
+    {
         return None;
     }
     let mut shut = open.checked_sub(1)?;
@@ -611,8 +664,20 @@ fn lookup(t: &Tokens, i: usize) -> Option<(Piece, usize)> {
     if entries.is_empty() {
         return None;
     }
-    let start = if wrapped { low.checked_sub(1).filter(|&s| t.at(s).kind == Kind::Mark(b'('))? } else { low };
-    Some((Piece::Map { entries, index: t.raw(t.at(i - 1)).to_owned(), or_id: false }, start))
+    let start = if wrapped {
+        low.checked_sub(1)
+            .filter(|&s| t.at(s).kind == Kind::Mark(b'('))?
+    } else {
+        low
+    };
+    Some((
+        Piece::Map {
+            entries,
+            index: t.raw(t.at(i - 1)).to_owned(),
+            or_id: false,
+        },
+        start,
+    ))
 }
 
 /// Whether a sum names chunks: it reads a map of them, or it is what the
@@ -647,7 +712,9 @@ fn names_chunks(t: &Tokens, chain: &[Piece], start: usize) -> bool {
     } else {
         return false;
     }
-    t.back(j, 1).kind == Kind::Mark(b'=') && t.is(t.back(j, 2), "u") && t.back(j, 3).kind == Kind::Mark(b'.')
+    t.back(j, 1).kind == Kind::Mark(b'=')
+        && t.is(t.back(j, 2), "u")
+        && t.back(j, 3).kind == Kind::Mark(b'.')
 }
 
 #[cfg(test)]
@@ -657,8 +724,14 @@ mod tests {
     #[test]
     fn runtimes_name_their_chunks() {
         let table: &[(&str, &[&str])] = &[
-            (r#"r.p="/x/";s=r.p+"js/"+e+"."+{214:"8f",587:"c2"}[e]+".js""#, &["/x/js/214.8f.js", "/x/js/587.c2.js"]),
-            (r#"r.u=e=>"js/"+({214:"admin"}[e]||e)+"."+{214:"8f",9:"aa"}[e]+".js""#, &["js/admin.8f.js", "js/9.aa.js"]),
+            (
+                r#"r.p="/x/";s=r.p+"js/"+e+"."+{214:"8f",587:"c2"}[e]+".js""#,
+                &["/x/js/214.8f.js", "/x/js/587.c2.js"],
+            ),
+            (
+                r#"r.u=e=>"js/"+({214:"admin"}[e]||e)+"."+{214:"8f",9:"aa"}[e]+".js""#,
+                &["js/admin.8f.js", "js/9.aa.js"],
+            ),
             (r#"r.u=e=>`js/${({214:"admin"})[e]||e}.js`"#, &[]),
             (r#"r.u=e=>`js/${e}.${{214:"8f"}[e]}.js`"#, &["js/214.8f.js"]),
             (r#"x="js/"+{214:"8f"}[a]+b+".js""#, &[]),
@@ -674,7 +747,10 @@ mod tests {
         assert!(l.is_runtime() && l.listed().is_empty());
         assert_eq!(l.chunks(&["7".into()]), ["js/7.chunk.js"]);
         assert!(!Loads::read(r#"f=e=>"js/"+e+".js""#).is_runtime());
-        assert_eq!(Loads::read(r#"n.e(214).then(n.bind(n,1));n.e("a-b")"#).ids, ["214", "a-b"]);
+        assert_eq!(
+            Loads::read(r#"n.e(214).then(n.bind(n,1));n.e("a-b")"#).ids,
+            ["214", "a-b"]
+        );
     }
 
     #[test]
@@ -684,7 +760,17 @@ mod tests {
             m=["assets/e.js"];y={"./f.js":1};z="node_modules/g.js";w='{"k":"/h/i.mjs"}';v="a b.js";u="\u002Fj.js";t="https://a.test/k.js?v=1""#,
         );
         assert_eq!(l.imports, ["./a.js", "b", "c", "./d.js"]);
-        assert_eq!(l.files, ["./a.js", "./d.js", "assets/e.js", "/h/i.mjs", "/j.js", "https://a.test/k.js?v=1"]);
+        assert_eq!(
+            l.files,
+            [
+                "./a.js",
+                "./d.js",
+                "assets/e.js",
+                "/h/i.mjs",
+                "/j.js",
+                "https://a.test/k.js?v=1"
+            ]
+        );
     }
 
     #[test]

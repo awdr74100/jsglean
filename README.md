@@ -39,7 +39,10 @@ and, with `-jsonl`, a last object of kind `incomplete` with the reasons.
 
 ```sh
 cargo build --release   # target/release/jsglean
+just check              # every gate a change must pass
 ```
+
+`just check` needs just, typos-cli, cargo-deny, cargo-shear and cargo-nextest.
 
 ## Flags
 

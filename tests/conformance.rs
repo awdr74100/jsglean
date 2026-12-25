@@ -35,17 +35,32 @@ fn read(scripts: &[String]) -> Routes {
         .iter()
         .map(|s| {
             let (name, text) = s.split_once(": ").expect("a name and a text");
-            Source { url: format!("https://app.test/{name}"), text: text.to_owned() }
+            Source {
+                url: format!("https://app.test/{name}"),
+                text: text.to_owned(),
+            }
         })
         .collect();
     let r = resolve(&sources);
     let of = |partial: bool| {
-        let line = |r: &jsglean::Route| format!("{} {}", r.method.map_or("", |m| m.as_str()), r.path).trim().to_owned();
-        let mut v: Vec<String> = r.routes.iter().filter(|r| r.partial == partial).map(line).collect();
+        let line = |r: &jsglean::Route| {
+            format!("{} {}", r.method.map_or("", |m| m.as_str()), r.path)
+                .trim()
+                .to_owned()
+        };
+        let mut v: Vec<String> = r
+            .routes
+            .iter()
+            .filter(|r| r.partial == partial)
+            .map(line)
+            .collect();
         v.sort();
         v
     };
-    Routes { routes: of(false), partial: of(true) }
+    Routes {
+        routes: of(false),
+        partial: of(true),
+    }
 }
 
 #[test]

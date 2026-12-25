@@ -34,7 +34,11 @@ impl std::str::FromStr for Scope {
 /// no public suffix, is a site of its own.
 #[must_use]
 pub fn site(u: &Url) -> String {
-    let host = u.host_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+    let host = u
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if let Some(Host::Domain(_)) = u.host()
         && let Some(d) = psl::domain_str(&host)
     {
@@ -46,7 +50,12 @@ pub fn site(u: &Url) -> String {
 /// Whether two addresses are of one host and port.
 #[must_use]
 pub fn same_host(a: &Url, b: &Url) -> bool {
-    let host = |u: &Url| u.host_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+    let host = |u: &Url| {
+        u.host_str()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
     host(a) == host(b) && a.port_or_known_default() == b.port_or_known_default()
 }
 
@@ -103,7 +112,10 @@ pub fn private_host(u: &Url) -> bool {
         Some(Host::Ipv6(a)) => private6(a),
         Some(Host::Domain(d)) => {
             let d = d.trim_end_matches('.').to_ascii_lowercase();
-            !d.contains('.') || [".localhost", ".local", ".internal", ".localdomain"].iter().any(|end| d.ends_with(end))
+            !d.contains('.')
+                || [".localhost", ".local", ".internal", ".localdomain"]
+                    .iter()
+                    .any(|end| d.ends_with(end))
         }
         None => true,
     }
@@ -195,7 +207,14 @@ mod tests {
         ] {
             assert!(private_host(&url(&format!("http://{s}/"))), "{s}");
         }
-        for s in ["1.1.1.1", "172.32.0.1", "100.128.0.1", "[2606:4700::1111]", "[64:ff9b::101:101]", "example.com"] {
+        for s in [
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.128.0.1",
+            "[2606:4700::1111]",
+            "[64:ff9b::101:101]",
+            "example.com",
+        ] {
             assert!(!private_host(&url(&format!("http://{s}/"))), "{s}");
         }
     }
@@ -203,7 +222,10 @@ mod tests {
     #[test]
     fn a_site_is_a_registrable_domain() {
         assert_eq!(site(&url("https://a.b.example.co.uk")), "example.co.uk");
-        assert_ne!(site(&url("https://a.github.io")), site(&url("https://b.github.io")));
+        assert_ne!(
+            site(&url("https://a.github.io")),
+            site(&url("https://b.github.io"))
+        );
         assert_eq!(site(&url("http://10.0.0.1:80")), "10.0.0.1");
     }
 
@@ -233,6 +255,8 @@ mod tests {
         r.scope = Scope::Site;
         assert!(r.in_scope(&cdn) && !r.in_scope(&url("https://example.org/a.js")));
         r.scope = Scope::All;
-        assert!(r.in_scope(&url("https://example.org/a.js")) && !r.in_scope(&url("file:///etc/passwd")));
+        assert!(
+            r.in_scope(&url("https://example.org/a.js")) && !r.in_scope(&url("file:///etc/passwd"))
+        );
     }
 }

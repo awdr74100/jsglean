@@ -1,0 +1,10 @@
+# Spelling, checked by `just typos` (part of `just check`) with typos-cli.
+[default]
+extend-ignore-re = [
+    # Data that is spelled as it is on purpose: end the line with this marker.
+    "(?Rm)^.*(#|//)\\s*spellchecker:disable-line$",
+]
+
+[files]
+# Scripts as bundlers and minifiers write them.
+extend-exclude = ["tests/fixtures/*.jsonl"]

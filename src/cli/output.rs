@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    fmt::Write as _,
     fs,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -52,18 +53,23 @@ pub fn records(
         context.then(|| {
             let text = &sources[script].text;
             let starts = lines[script].get_or_insert_with(|| {
-                std::iter::once(0).chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|i| i + 1)).collect()
+                std::iter::once(0)
+                    .chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|i| i + 1))
+                    .collect()
             });
             find_place(text, starts, pos as usize)
         })
     };
     let mut out = Vec::with_capacity(r.routes.len() + r.literals.len());
     for r in r.routes {
-        let (url, kind) =
-            if r.partial { (format!("{{base}}{}", r.path), "partial") } else { (absolute(base, &r.path), "built") };
+        let (url, kind) = if r.partial {
+            (format!("{{base}}{}", r.path), "partial")
+        } else {
+            (absolute(base, &r.path), "built")
+        };
         out.push(Record {
             url,
-            method: r.method.map(|m| m.as_str()),
+            method: r.method.map(jsglean::find::Method::as_str),
             kind,
             source: sources[r.script].url.clone(),
             page: page.to_owned(),
@@ -103,7 +109,11 @@ fn find_place(text: &str, starts: &[usize], pos: usize) -> Place {
     // a bundle is one long line: only the code around the call says something
     let from = text.floor_char_boundary(pos.saturating_sub(20).max(start));
     let to = text.floor_char_boundary((pos + 120).min(end));
-    Place { line, column: text[start..pos].chars().count() + 1, code: text[from..to.max(from)].trim().to_owned() }
+    Place {
+        line,
+        column: text[start..pos].chars().count() + 1,
+        code: text[from..to.max(from)].trim().to_owned(),
+    }
 }
 
 /// Where output goes: standard output, a file made whole by a rename at the
@@ -153,14 +163,19 @@ impl Printer {
     pub fn print(&mut self, r: &Record) -> io::Result<()> {
         let method = r.method.unwrap_or_default();
         let bare = format!(" {}", r.url);
-        if method.is_empty() && self.seen.contains(&bare) || !self.seen.insert(format!("{method} {}", r.url)) {
+        if method.is_empty() && self.seen.contains(&bare)
+            || !self.seen.insert(format!("{method} {}", r.url))
+        {
             return Ok(());
         }
         self.seen.insert(bare);
         *self.kinds.entry(r.kind).or_default() += 1;
         if self.summary {
             if r.kind != "literal" {
-                *self.methods.entry(r.method.unwrap_or("unknown")).or_default() += 1;
+                *self
+                    .methods
+                    .entry(r.method.unwrap_or("unknown"))
+                    .or_default() += 1;
                 *self.prefixes.entry(prefix(&r.url)).or_default() += 1;
             }
             return Ok(());
@@ -178,7 +193,14 @@ impl Printer {
         }
         write!(self.out, "{}", printable(&r.url))?;
         if let Some(p) = &r.place {
-            write!(self.out, "\t{}:{}:{}\t{}", printable(&r.source), p.line, p.column, printable(&p.code))?;
+            write!(
+                self.out,
+                "\t{}:{}:{}\t{}",
+                printable(&r.source),
+                p.line,
+                p.column,
+                printable(&p.code)
+            )?;
         }
         writeln!(self.out)
     }
@@ -206,31 +228,50 @@ impl Printer {
             }
         }
         self.out.flush()?;
-        drop(std::mem::replace(&mut self.out, BufWriter::new(Box::new(io::sink()))));
+        drop(std::mem::replace(
+            &mut self.out,
+            BufWriter::new(Box::new(io::sink())),
+        ));
         if let Target::File { temp, to } = std::mem::replace(&mut self.target, Target::Direct) {
             fs::rename(&temp, &to).inspect_err(|_| drop(fs::remove_file(&temp)))?;
         }
         let n = self.omitted;
-        Ok((n > 0).then(|| format!("{} not printed (-limit)", jsglean::fetch::count(n, "more route"))))
+        Ok((n > 0).then(|| {
+            format!(
+                "{} not printed (-limit)",
+                jsglean::fetch::count(n, "more route")
+            )
+        }))
     }
 
     fn summarize(&mut self, lacks: &[String]) -> io::Result<()> {
-        let mut top: Vec<(String, usize)> = std::mem::take(&mut self.prefixes).into_iter().collect();
+        let mut top: Vec<(String, usize)> =
+            std::mem::take(&mut self.prefixes).into_iter().collect();
         top.sort_by_key(|(p, n)| (std::cmp::Reverse(*n), p.clone()));
         let rest = top.len().saturating_sub(self.limit.unwrap_or(20));
         top.truncate(self.limit.unwrap_or(20));
         let of = |k: &str| self.kinds.get(k).copied().unwrap_or(0);
         let (built, partial, literal) = (of("built"), of("partial"), of("literal"));
         if self.jsonl {
-            let top: Vec<_> = top.iter().map(|(p, n)| serde_json::json!({ "url": p, "routes": n })).collect();
+            let top: Vec<_> = top
+                .iter()
+                .map(|(p, n)| serde_json::json!({ "url": p, "routes": n }))
+                .collect();
             let v = serde_json::json!({
                 "kind": "summary", "built": built, "partial": partial, "literal": literal,
                 "methods": self.methods, "prefixes": top, "more_prefixes": rest, "incomplete": lacks,
             });
             return self.json(&v);
         }
-        writeln!(self.out, "{built} built, {partial} partial, {literal} literal")?;
-        let methods: Vec<String> = self.methods.iter().map(|(m, n)| format!("{m} {n}")).collect();
+        writeln!(
+            self.out,
+            "{built} built, {partial} partial, {literal} literal"
+        )?;
+        let methods: Vec<String> = self
+            .methods
+            .iter()
+            .map(|(m, n)| format!("{m} {n}"))
+            .collect();
         if !methods.is_empty() {
             writeln!(self.out, "{}", methods.join(", "))?;
         }
@@ -272,16 +313,27 @@ fn open(to: &Path) -> io::Result<(Box<dyn Write + Send>, Target)> {
     if meta.as_ref().is_ok_and(fs::Metadata::is_dir) {
         return Err(io::Error::other("is a directory"));
     }
-    let descriptor = real.starts_with("/dev") || real.starts_with("/proc") || to.starts_with("/dev");
+    let descriptor =
+        real.starts_with("/dev") || real.starts_with("/proc") || to.starts_with("/dev");
     if descriptor || meta.as_ref().is_ok_and(|m| !m.is_file()) {
-        let f = fs::OpenOptions::new().append(descriptor).write(true).open(to)?;
+        let f = fs::OpenOptions::new()
+            .append(descriptor)
+            .write(true)
+            .open(to)?;
         return Ok((Box::new(f), Target::Direct));
     }
-    let dir = real.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = real
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let temp = dir.join(format!(".jsglean-{}.tmp", std::process::id()));
-    let f = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     if let Ok(m) = meta {
-        fs::set_permissions(&temp, m.permissions()).inspect_err(|_| drop(fs::remove_file(&temp)))?;
+        fs::set_permissions(&temp, m.permissions())
+            .inspect_err(|_| drop(fs::remove_file(&temp)))?;
     }
     Ok((Box::new(f), Target::File { temp, to: real }))
 }
@@ -308,7 +360,10 @@ fn prefix(url: &str) -> String {
 pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
     let bad = |c: char| {
         c.is_control()
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{fffd}')
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{fffd}'
+            )
             || ('\u{202a}'..='\u{202e}').contains(&c)
             || ('\u{2066}'..='\u{2069}').contains(&c)
     };
@@ -319,7 +374,9 @@ pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
     for c in s.chars() {
         if bad(c) {
             let mut b = [0; 4];
-            c.encode_utf8(&mut b).bytes().for_each(|b| out.push_str(&format!("%{b:02X}")));
+            c.encode_utf8(&mut b).bytes().for_each(|b| {
+                let _ = write!(out, "%{b:02X}");
+            });
         } else {
             out.push(c);
         }
@@ -338,7 +395,10 @@ mod tests {
 
     #[test]
     fn prefixes_reach_past_the_version() {
-        assert_eq!(prefix("https://a.test/api/v1/users/{x}/posts"), "https://a.test/api/v1/users");
+        assert_eq!(
+            prefix("https://a.test/api/v1/users/{x}/posts"),
+            "https://a.test/api/v1/users"
+        );
         assert_eq!(prefix("/users/me/posts?x=1"), "/users/me");
         assert_eq!(prefix("{base}/a"), "{base}/a");
         assert_eq!(prefix("https://a.test"), "https://a.test");
@@ -349,6 +409,9 @@ mod tests {
         let text = "a\nüb fetch('/x')\nc";
         let starts = [0, 2, text.len() - 1];
         let p = find_place(text, &starts, 6);
-        assert_eq!((p.line, p.column, p.code.as_str()), (2, 4, "üb fetch('/x')"));
+        assert_eq!(
+            (p.line, p.column, p.code.as_str()),
+            (2, 4, "üb fetch('/x')")
+        );
     }
 }

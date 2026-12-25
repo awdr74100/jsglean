@@ -23,7 +23,10 @@ struct Attributes(Vec<(String, String)>);
 
 impl Attributes {
     fn get(&self, name: &str) -> &str {
-        self.0.iter().find(|(k, _)| k == name).map_or("", |(_, v)| v.trim())
+        self.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or("", |(_, v)| v.trim())
     }
 }
 
@@ -51,7 +54,10 @@ impl Document {
             (attributes, i) = read_attributes(html, i, wanted);
             // elements whose text is no markup
             let mut text = "";
-            if matches!(name.as_str(), "script" | "style" | "textarea" | "title" | "template-text") {
+            if matches!(
+                name.as_str(),
+                "script" | "style" | "textarea" | "title" | "template-text"
+            ) {
                 let end = close(b, i, name.as_bytes());
                 text = &html[i..end];
                 i = end;
@@ -81,13 +87,15 @@ impl Document {
                 let rel = a.get("rel").to_ascii_lowercase();
                 let has = |r| rel.split_ascii_whitespace().any(|x| x == r);
                 let script = has("modulepreload")
-                    || (has("preload") || has("prefetch")) && a.get("as").eq_ignore_ascii_case("script");
+                    || (has("preload") || has("prefetch"))
+                        && a.get("as").eq_ignore_ascii_case("script");
                 if script && !a.get("href").is_empty() {
                     self.scripts.push(a.get("href").to_owned());
                 }
             }
             "form" if self.forms.len() < FORMS => {
-                self.forms.push((a.get("action").to_owned(), a.get("method").to_owned()));
+                self.forms
+                    .push((a.get("action").to_owned(), a.get("method").to_owned()));
             }
             "base" if self.base.is_none() && !a.get("href").is_empty() => {
                 self.base = at.join(a.get("href")).ok();
@@ -104,7 +112,9 @@ impl Document {
         for (action, method) in &self.forms {
             // with no action a form is sent to the page, whatever the base
             let from = if action.is_empty() { page } else { base };
-            let Ok(mut u) = from.join(action) else { continue };
+            let Ok(mut u) = from.join(action) else {
+                continue;
+            };
             if !matches!(u.scheme(), "http" | "https") {
                 continue;
             }
@@ -116,7 +126,12 @@ impl Document {
             let _ = u.set_username("");
             let _ = u.set_password(None);
             u.set_fragment(None);
-            let u = u.as_str().replace('`', "%60").replace('\\', "%5C").replace('$', "%24").replace('"', "%22");
+            let u = u
+                .as_str()
+                .replace('`', "%60")
+                .replace('\\', "%5C")
+                .replace('$', "%24")
+                .replace('"', "%22");
             let _ = write!(out, "<form method=\"{method}\" action=\"{u}\"></form>");
         }
         (!out.is_empty()).then(|| format!("document.body.innerHTML=`{out}`;"))
@@ -125,7 +140,9 @@ impl Document {
 
 /// Whether a browser runs a script of this type.
 fn is_code(kind: &str) -> bool {
-    matches!(kind, "" | "module" | "module-shim") || kind.contains("javascript") || kind.contains("ecmascript")
+    matches!(kind, "" | "module" | "module-shim")
+        || kind.contains("javascript")
+        || kind.contains("ecmascript")
 }
 
 /// Where `</name` stands, or the end.
@@ -133,7 +150,9 @@ fn close(b: &[u8], from: usize, name: &[u8]) -> usize {
     let mut i = from;
     while let Some(n) = memchr::memmem::find(&b[i..], b"</") {
         i += n;
-        if b.get(i + 2..i + 2 + name.len()).is_some_and(|t| t.eq_ignore_ascii_case(name)) {
+        if b.get(i + 2..i + 2 + name.len())
+            .is_some_and(|t| t.eq_ignore_ascii_case(name))
+        {
             return i;
         }
         i += 2;
@@ -167,19 +186,16 @@ fn read_attributes(html: &str, mut i: usize, keep: bool) -> (Attributes, usize) 
             while i < b.len() && b[i].is_ascii_whitespace() {
                 i += 1;
             }
-            match b.get(i) {
-                Some(&q @ (b'"' | b'\'')) => {
-                    let end = memchr::memchr(q, &b[i + 1..]).map_or(b.len(), |n| i + 1 + n);
-                    value = i + 1..end;
-                    i = (end + 1).min(b.len());
+            if let Some(&q @ (b'"' | b'\'')) = b.get(i) {
+                let end = memchr::memchr(q, &b[i + 1..]).map_or(b.len(), |n| i + 1 + n);
+                value = i + 1..end;
+                i = (end + 1).min(b.len());
+            } else {
+                let start = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                    i += 1;
                 }
-                _ => {
-                    let start = i;
-                    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
-                        i += 1;
-                    }
-                    value = start..i;
-                }
+                value = start..i;
             }
         }
         // the first of two attributes of one name counts
@@ -201,33 +217,33 @@ fn entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let known = rest[1..].split_once(';').filter(|(n, _)| n.len() <= 8).and_then(|(name, after)| {
-            let c = match name {
-                "amp" => '&',
-                "quot" => '"',
-                "apos" => '\'',
-                "lt" => '<',
-                "gt" => '>',
-                _ => {
-                    let n = name.strip_prefix('#')?;
-                    let n = match n.strip_prefix(['x', 'X']) {
-                        Some(h) => u32::from_str_radix(h, 16).ok()?,
-                        None => n.parse().ok()?,
-                    };
-                    char::from_u32(n)?
-                }
-            };
-            Some((c, after))
-        });
-        match known {
-            Some((c, after)) => {
-                out.push(c);
-                rest = after;
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        let known = rest[1..]
+            .split_once(';')
+            .filter(|(n, _)| n.len() <= 8)
+            .and_then(|(name, after)| {
+                let c = match name {
+                    "amp" => '&',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    "lt" => '<',
+                    "gt" => '>',
+                    _ => {
+                        let n = name.strip_prefix('#')?;
+                        let n = match n.strip_prefix(['x', 'X']) {
+                            Some(h) => u32::from_str_radix(h, 16).ok()?,
+                            None => n.parse().ok()?,
+                        };
+                        char::from_u32(n)?
+                    }
+                };
+                Some((c, after))
+            });
+        if let Some((c, after)) = known {
+            out.push(c);
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);
@@ -258,7 +274,13 @@ mod tests {
 
     #[test]
     fn the_first_base_counts() {
-        assert_eq!(read("<base href='/z/'><base href='/w/'>").base.unwrap().as_str(), "https://a.test/z/");
+        assert_eq!(
+            read("<base href='/z/'><base href='/w/'>")
+                .base
+                .unwrap()
+                .as_str(),
+            "https://a.test/z/"
+        );
     }
 
     #[test]
@@ -277,7 +299,15 @@ mod tests {
 
     #[test]
     fn broken_markup_ends() {
-        for s in ["<script", "<script src=\"", "<a =", "<", "<script>", "<!--", "<form é='ü"] {
+        for s in [
+            "<script",
+            "<script src=\"",
+            "<a =",
+            "<",
+            "<script>",
+            "<!--",
+            "<form é='ü",
+        ] {
             let _ = read(s);
         }
         let _ = read(&"<script ".repeat(100_000));

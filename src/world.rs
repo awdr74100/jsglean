@@ -68,7 +68,7 @@ pub struct World {
     pub by_key: FxHashMap<Atom, SmallVec<[u32; 1]>>,
     pub roles: FxHashMap<At, Role>,
     /// Functions that are a bundler's require.
-    pub requires: FxHashMap<At, ()>,
+    pub requires: FxHashSet<At>,
     /// Names scripts that are no modules share; `None` where two bind one.
     globals: FxHashMap<Atom, Option<At>>,
     /// Functions that only pass their arguments on, and to what.
@@ -105,7 +105,7 @@ impl World {
             modules: Vec::new(),
             by_key: FxHashMap::default(),
             roles: FxHashMap::default(),
-            requires: FxHashMap::default(),
+            requires: FxHashSet::default(),
             globals: FxHashMap::default(),
             forwards: FxHashMap::default(),
             iterated: FxHashMap::default(),
@@ -119,40 +119,83 @@ impl World {
                 if s.symbols[sym as usize].writes.is_empty() {
                     continue;
                 }
-                let at = At { file: i as u32, id: sym };
-                w.globals.entry(name).and_modify(|e| *e = None).or_insert(Some(at));
+                let at = At {
+                    file: index(i),
+                    id: sym,
+                };
+                w.globals
+                    .entry(name)
+                    .and_modify(|e| *e = None)
+                    .or_insert(Some(at));
             }
         }
         for s in &w.scripts {
-            w.assigned.extend(s.member_writes.iter().filter_map(|m| m.key));
-            w.assigned.extend(s.classes.iter().flat_map(|c| c.fields.iter().filter_map(|f| f.0)));
+            w.assigned
+                .extend(s.member_writes.iter().filter_map(|m| m.key));
+            w.assigned.extend(
+                s.classes
+                    .iter()
+                    .flat_map(|c| c.fields.iter().filter_map(|f| f.0)),
+            );
         }
         let read: FxHashSet<Atom> = w
             .scripts
             .par_iter()
-            .map(|s| s.nodes.iter().filter_map(|n| if let Node::Member(_, k) = n { Some(*k) } else { None }).collect())
-            .reduce(FxHashSet::default, |a, b| if a.len() < b.len() { &b | &a } else { &a | &b });
+            .map(|s| {
+                s.nodes
+                    .iter()
+                    .filter_map(|n| {
+                        if let Node::Member(_, k) = n {
+                            Some(*k)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .reduce(FxHashSet::default, |a, b| {
+                if a.len() < b.len() { &b | &a } else { &a | &b }
+            });
         let properties = w.names.get_or_intern_static("globalProperties");
         for (file, s) in w.scripts.iter().enumerate() {
             for m in &s.member_writes {
-                let at = At { file: file as u32, id: m.write.value };
+                let at = At {
+                    file: index(file),
+                    id: m.write.value,
+                };
                 if let (Some(key), Node::Global(on)) = (m.key, s.node(m.object))
                     && on == w.k.window
                 {
-                    w.undeclared.entry(key).and_modify(|v| *v = None).or_insert(Some(at));
+                    w.undeclared
+                        .entry(key)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(at));
                 }
                 if let (Some(key), Node::Member(_, on)) = (m.key, s.node(m.object))
                     && (on == w.k.prototype || on == properties)
                     && !matches!(s.node(m.write.value), Node::Fn(_))
                 {
-                    w.shared.entry(key).and_modify(|v| *v = None).or_insert(Some(at));
+                    w.shared
+                        .entry(key)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(at));
                 }
             }
-            let getters = s.classes.iter().flat_map(|c| &c.members).filter(|m| m.kind == PropKind::Getter);
-            w.unread.extend(getters.filter(|m| !read.contains(&m.key)).filter_map(|m| match s.node(m.value) {
-                Node::Fn(id) => Some(At { file: file as u32, id }),
-                _ => None,
-            }));
+            let getters = s
+                .classes
+                .iter()
+                .flat_map(|c| &c.members)
+                .filter(|m| m.kind == PropKind::Getter);
+            w.unread
+                .extend(getters.filter(|m| !read.contains(&m.key)).filter_map(|m| {
+                    match s.node(m.value) {
+                        Node::Fn(id) => Some(At {
+                            file: index(file),
+                            id,
+                        }),
+                        _ => None,
+                    }
+                }));
         }
         w.tables();
         w.exports();
@@ -206,9 +249,19 @@ impl World {
         }
         let url = Url::parse(base).ok()?.join(spec).ok()?;
         // sources name a module without its extension
-        ["", ".js", ".mjs", ".ts", ".tsx", ".jsx", "/index.js", "/index.mjs", "/index.ts"]
-            .iter()
-            .find_map(|end| self.files.get(format!("{url}{end}").as_str()).copied())
+        [
+            "",
+            ".js",
+            ".mjs",
+            ".ts",
+            ".tsx",
+            ".jsx",
+            "/index.js",
+            "/index.mjs",
+            "/index.ts",
+        ]
+        .iter()
+        .find_map(|end| self.files.get(format!("{url}{end}").as_str()).copied())
     }
 
     /// Finds the tables of modules bundlers write: an object or an array of
@@ -220,7 +273,10 @@ impl World {
             .par_iter()
             .enumerate()
             .map(|(file, s)| {
-                let at = |id| At { file: file as u32, id };
+                let at = |id| At {
+                    file: index(file),
+                    id,
+                };
                 let mut out = Vec::new();
                 let modules = s.module_functions(&k);
                 if modules.is_empty() {
@@ -262,7 +318,9 @@ impl World {
                     }
                     // a table is one if a function of it uses what it is given
                     // as a module does
-                    if out.len() > start && !out[start..].iter().any(|(_, f)| modules.contains(&f.id)) {
+                    if out.len() > start
+                        && !out[start..].iter().any(|(_, f)| modules.contains(&f.id))
+                    {
                         out.truncate(start);
                     }
                 }
@@ -270,11 +328,19 @@ impl World {
             })
             .collect();
         for (key, func) in found.into_iter().flatten() {
-            let id = self.modules.len() as u32;
-            self.modules.push(Module { func: Some(func), ..Module::default() });
+            let id = index(self.modules.len());
+            self.modules.push(Module {
+                func: Some(func),
+                ..Module::default()
+            });
             self.by_key.entry(key).or_default().push(id);
             let syms = self.func(func).param_syms.clone();
-            let sym = |i: usize| syms.get(i).filter(|&&s| s != TOP).map(|&id| At { file: func.file, id });
+            let sym = |i: usize| {
+                syms.get(i).filter(|&&s| s != TOP).map(|&id| At {
+                    file: func.file,
+                    id,
+                })
+            };
             if syms.len() == 1 {
                 // Turbopack: one context object that is all three
                 if let Some(s) = sym(0) {
@@ -282,7 +348,10 @@ impl World {
                 }
                 continue;
             }
-            for (i, role) in [Role::Module(id), Role::Exports(id), Role::Require].into_iter().enumerate() {
+            for (i, role) in [Role::Module(id), Role::Exports(id), Role::Require]
+                .into_iter()
+                .enumerate()
+            {
                 if let Some(s) = sym(i) {
                     self.roles.insert(s, role);
                 }
@@ -291,14 +360,20 @@ impl World {
         // a function that calls e[n](module, module.exports, itself)
         for (file, s) in self.scripts.iter().enumerate() {
             for site in &s.sites {
-                let Node::Call(callee, args) = s.node(site.node) else { continue };
+                let Node::Call(callee, args) = s.node(site.node) else {
+                    continue;
+                };
                 let args = s.list(args);
                 let table = match s.node(callee) {
                     Node::Member(t, c) if c == k.call => t,
                     _ => callee,
                 };
-                let (Node::Index(_, key), Some(&last)) = (s.node(table), args.last()) else { continue };
-                let (Node::Ref(key), Node::Ref(own)) = (s.node(key), s.node(last)) else { continue };
+                let (Node::Index(_, key), Some(&last)) = (s.node(table), args.last()) else {
+                    continue;
+                };
+                let (Node::Ref(key), Node::Ref(own)) = (s.node(key), s.node(last)) else {
+                    continue;
+                };
                 if site.func == TOP || args.len() < 3 {
                     continue;
                 }
@@ -308,7 +383,10 @@ impl World {
                     .iter()
                     .any(|w| matches!(s.node(w.value), Node::Fn(g) if g == site.func));
                 if is_own && f.param_syms.first() == Some(&key) {
-                    self.requires.insert(At { file: file as u32, id: site.func }, ());
+                    self.requires.insert(At {
+                        file: index(file),
+                        id: site.func,
+                    });
                 }
             }
         }
@@ -319,14 +397,19 @@ impl World {
         let k = self.k;
         let mut found: Vec<(u32, Option<Atom>, At)> = Vec::new();
         for (file, s) in self.scripts.iter().enumerate() {
-            let at = |id| At { file: file as u32, id };
+            let at = |id| At {
+                file: index(file),
+                id,
+            };
             let role = |n: Id| match s.node(n) {
                 Node::Ref(sym) => self.roles.get(&at(sym)).copied(),
                 _ => None,
             };
             for w in &s.member_writes {
                 match (role(w.object), w.key) {
-                    (Some(Role::Exports(m)), Some(key)) => found.push((m, Some(key), at(w.write.value))),
+                    (Some(Role::Exports(m)), Some(key)) => {
+                        found.push((m, Some(key), at(w.write.value)));
+                    }
                     (Some(Role::Module(m)), Some(key)) if key == k.exports => {
                         found.push((m, None, at(w.write.value)));
                     }
@@ -341,8 +424,12 @@ impl World {
                 }
             }
             for site in &s.sites {
-                let Node::Call(callee, args) = s.node(site.node) else { continue };
-                let Node::Member(o, name) = s.node(callee) else { continue };
+                let Node::Call(callee, args) = s.node(site.node) else {
+                    continue;
+                };
+                let Node::Member(o, name) = s.node(callee) else {
+                    continue;
+                };
                 let args = s.list(args);
                 let turbo = name == k.s && matches!(role(o), Some(Role::Module(_)));
                 let m = if turbo {
@@ -352,7 +439,9 @@ impl World {
                 } else {
                     continue;
                 };
-                let Some(Role::Exports(m) | Role::Module(m)) = m else { continue };
+                let Some(Role::Exports(m) | Role::Module(m)) = m else {
+                    continue;
+                };
                 let list = if turbo { args.first() } else { args.get(1) };
                 let Some(&list) = list else { continue };
                 match s.node(list) {
@@ -383,7 +472,8 @@ impl World {
                     Node::Str(key) if args.len() >= 3 => {
                         let v = match s.node(args[2]) {
                             Node::Object(l) => {
-                                let get = |n| s.entries(l).iter().find(|p| p.key == n).map(|p| p.value);
+                                let get =
+                                    |n| s.entries(l).iter().find(|p| p.key == n).map(|p| p.value);
                                 get(k.get).and_then(|g| s.getter(g)).or(get(k.value))
                             }
                             _ => s.getter(args[2]),
@@ -417,14 +507,22 @@ impl World {
         let k = self.k;
         for (file, s) in self.scripts.iter().enumerate() {
             for site in &s.sites {
-                let Node::Call(callee, args) = s.node(site.node) else { continue };
-                let Node::Member(target, name) = s.node(callee) else { continue };
+                let Node::Call(callee, args) = s.node(site.node) else {
+                    continue;
+                };
+                let Node::Member(target, name) = s.node(callee) else {
+                    continue;
+                };
                 if let Some(&f) = s.list(args).first()
                     && let Node::Fn(f) = s.node(f)
-                    && matches!(self.str(name), "map" | "forEach" | "flatMap" | "filter" | "some" | "every" | "find")
+                    && matches!(
+                        self.str(name),
+                        "map" | "forEach" | "flatMap" | "filter" | "some" | "every" | "find"
+                    )
                 {
-                    let file = file as u32;
-                    self.iterated.insert(At { file, id: f }, At { file, id: target });
+                    let file = index(file);
+                    self.iterated
+                        .insert(At { file, id: f }, At { file, id: target });
                     continue;
                 }
                 let [_, given] = *s.list(args) else { continue };
@@ -443,8 +541,9 @@ impl World {
                     _ => continue,
                 };
                 if func != TOP {
-                    let file = file as u32;
-                    self.forwards.insert(At { file, id: func }, At { file, id: target });
+                    let file = index(file);
+                    self.forwards
+                        .insert(At { file, id: func }, At { file, id: target });
                 }
             }
         }
@@ -466,16 +565,23 @@ impl Script {
     /// The functions that treat their parameters as a bundler's modules do.
     fn module_functions(&self, k: &Keys) -> FxHashSet<Id> {
         let is = |f: Id, n: Id, i: usize| {
-            f != TOP && matches!(self.node(n), Node::Ref(s) if self.funcs[f as usize].param_syms.get(i) == Some(&s))
+            f != TOP
+                && matches!(self.node(n), Node::Ref(s) if self.funcs[f as usize].param_syms.get(i) == Some(&s))
         };
         let calls = self.sites.iter().filter(|site| {
             let f = site.func;
-            let Node::Call(callee, args) = self.node(site.node) else { return false };
+            let Node::Call(callee, args) = self.node(site.node) else {
+                return false;
+            };
             let first = self.list(args).first().copied();
             match self.node(callee) {
                 // require(id)
                 Node::Ref(_) => {
-                    is(f, callee, 2) && matches!(first.map(|a| self.node(a)), Some(Node::Num(_) | Node::Str(_)))
+                    is(f, callee, 2)
+                        && matches!(
+                            first.map(|a| self.node(a)),
+                            Some(Node::Num(_) | Node::Str(_))
+                        )
                 }
                 Node::Member(o, name) => {
                     is(f, o, 2) && first.is_some_and(|a| is(f, a, 1))
@@ -486,15 +592,24 @@ impl Script {
                 _ => false,
             }
         });
-        let writes = self.member_writes.iter().filter(|w| is(w.write.func, w.object, 1));
-        calls.map(|s| s.func).chain(writes.map(|w| w.write.func)).collect()
+        let writes = self
+            .member_writes
+            .iter()
+            .filter(|w| is(w.write.func, w.object, 1));
+        calls
+            .map(|s| s.func)
+            .chain(writes.map(|w| w.write.func))
+            .collect()
     }
 }
 
 /// Every script by its address, and by what an import map calls it.
 fn files(scripts: &[Script], imports: &[(String, String)]) -> FxHashMap<Box<str>, u32> {
-    let mut out: FxHashMap<Box<str>, u32> =
-        scripts.iter().enumerate().map(|(i, s)| (s.url.clone(), i as u32)).collect();
+    let mut out: FxHashMap<Box<str>, u32> = scripts
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.url.clone(), index(i)))
+        .collect();
     for (name, to) in imports {
         if let Some(&i) = out.get(to.as_str()) {
             out.entry(name.as_str().into()).or_insert(i);

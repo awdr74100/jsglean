@@ -1,0 +1,20 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+# rustfmt decides.
+[*.rs]
+indent_size = 4
+
+[*.{py,sql,toml}]
+indent_size = 4
+
+# Two trailing spaces are a line break.
+[*.md]
+trim_trailing_whitespace = false

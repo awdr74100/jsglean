@@ -24,7 +24,9 @@ pub fn join(w: &World, base: &Base, t: &Text) -> Option<Text> {
     let absolute = match t.first() {
         Some(Part::Lit(a)) => {
             let s = w.str(*a);
-            s.starts_with("//") || s.split_once("://").is_some_and(|(p, _)| p.len() < 8 && !p.contains('/'))
+            s.starts_with("//")
+                || s.split_once("://")
+                    .is_some_and(|(p, _)| p.len() < 8 && !p.contains('/'))
         }
         Some(Part::Origin | Part::Protocol) => true,
         _ => false,
@@ -51,7 +53,9 @@ pub fn join(w: &World, base: &Base, t: &Text) -> Option<Text> {
                 Some(Part::Lit(a)) if w.str(*a).is_empty() && t.len() == 1 => return Some(out),
                 Some(Part::Lit(a)) if w.str(*a).starts_with('/') => {
                     if ends {
-                        out.push(Part::Lit(w.names.get_or_intern(w.str(*a).trim_start_matches('/'))));
+                        out.push(Part::Lit(
+                            w.names.get_or_intern(w.str(*a).trim_start_matches('/')),
+                        ));
                         out.extend(t[1..].iter().copied());
                         return Some(out);
                     }
@@ -109,7 +113,10 @@ pub fn route(w: &World, t: &Text) -> Option<Shape> {
 pub fn path(s: &str) -> Option<Shape> {
     let s = s.trim();
     // ./x of the page's own directory
-    let s = s.strip_prefix('.').filter(|r| r.starts_with('/')).unwrap_or(s);
+    let s = s
+        .strip_prefix('.')
+        .filter(|r| r.starts_with('/'))
+        .unwrap_or(s);
     let (s, _) = s.split_once('#').unwrap_or((s, ""));
     // `path + (path.includes("?") ? "&" : "?") + query`
     let (path, query) = s.split_once(['?', '&']).unwrap_or((s, ""));
@@ -128,7 +135,9 @@ pub fn path(s: &str) -> Option<Shape> {
             let end = rest.find('/')?;
             let host = &rest[..end];
             if host.is_empty()
-                || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+                || !host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
             {
                 return None;
             }
@@ -150,7 +159,10 @@ pub fn path(s: &str) -> Option<Shape> {
         partial = true;
         path = rest;
         // proto + "//" + host + path
-        while let Some(r) = path.strip_prefix(X).or_else(|| path.strip_prefix("//").and_then(|r| r.strip_prefix(X))) {
+        while let Some(r) = path
+            .strip_prefix(X)
+            .or_else(|| path.strip_prefix("//").and_then(|r| r.strip_prefix(X)))
+        {
             path = r;
         }
         // a value that ends in a slash, and what follows it
@@ -165,12 +177,15 @@ pub fn path(s: &str) -> Option<Shape> {
         return None;
     }
     // ./x and x are the same
-    let path = path.strip_prefix('.').filter(|p| p.starts_with('/')).unwrap_or(path);
+    let path = path
+        .strip_prefix('.')
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or(path);
     // ../x, from the page
     let known = path.trim_start_matches("../");
     let up = &path[..path.len() - known.len()];
     let path = placeholders(known)?;
-    if !is_route(&path) && !(!up.is_empty() && is_route(&format!("/{path}"))) {
+    if !is_route(&path) && (up.is_empty() || !is_route(&format!("/{path}"))) {
         return None;
     }
     let mut out = String::with_capacity(path.len() + 24);
@@ -182,18 +197,25 @@ pub fn path(s: &str) -> Option<Shape> {
     }
     out.push_str(up);
     out.push_str(&path);
-    Some(Shape { path: out, partial, query: names })
+    Some(Shape {
+        path: out,
+        partial,
+        query: names,
+    })
 }
 
 fn word(s: &str) -> bool {
-    s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    s.len() > 1
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Whether text can be a parameter's name.
 pub fn name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$' | '[' | ']'))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$' | '[' | ']'))
 }
 
 /// Writes each segment that varies as `{x}`. `None` where a segment is partly
@@ -204,7 +226,10 @@ fn placeholders(path: &str) -> Option<String> {
         if i > 0 {
             out.push('/');
         }
-        let named = seg.strip_prefix('<').and_then(|s| s.strip_suffix('>')).is_some_and(name)
+        let named = seg
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .is_some_and(name)
             || seg.strip_prefix(':').is_some_and(name)
             || seg
                 .strip_prefix('{')
@@ -215,9 +240,16 @@ fn placeholders(path: &str) -> Option<String> {
         } else if seg.contains(X) {
             let first = seg.find(X)?;
             let known: String = seg.chars().filter(|&c| c != X).collect();
-            if known.is_empty() || known.chars().all(|c| matches!(c, ':' | '.' | ',' | '-' | '_' | '~' | '@' | ';')) {
+            if known.is_empty()
+                || known
+                    .chars()
+                    .all(|c| matches!(c, ':' | '.' | ',' | '-' | '_' | '~' | '@' | ';'))
+            {
                 out.push_str("{x}");
-            } else if first == 0 && known.starts_with('.') && known[1..].chars().all(|c| c.is_ascii_alphanumeric()) {
+            } else if first == 0
+                && known.starts_with('.')
+                && known[1..].chars().all(|c| c.is_ascii_alphanumeric())
+            {
                 // {x}.json is a route; {x}.png is {x}
                 out.push_str("{x}");
                 if !is_static(&known) {
@@ -250,10 +282,12 @@ fn placeholders(path: &str) -> Option<String> {
 /// Whether a path names a file a page loads.
 pub fn is_static(path: &str) -> bool {
     const ENDS: [&str; 28] = [
-        "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "bmp", "css", "map", "woff", "woff2", "ttf", "otf",
-        "eot", "mp4", "webm", "mp3", "wav", "pdf", "js", "mjs", "vue", "wasm", "glb", "hdr", "html",
+        "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "bmp", "css", "map", "woff",
+        "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "wav", "pdf", "js", "mjs", "vue",
+        "wasm", "glb", "hdr", "html",
     ];
-    path.rsplit_once('.').is_some_and(|(_, e)| ENDS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    path.rsplit_once('.')
+        .is_some_and(|(_, e)| ENDS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 fn is_route(path: &str) -> bool {

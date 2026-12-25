@@ -283,8 +283,7 @@ impl<'w> Eval<'w> {
     pub fn eval(&self, at: At, env: &Env) -> Vals {
         match self.w.node(at) {
             Node::Str(a) if a == self.w.k.empty => return one(Val::Str(Text::new())),
-            Node::Str(a) => return one(Val::Str(smallvec![Part::Lit(a)])),
-            Node::Num(a) => return one(Val::Str(smallvec![Part::Lit(a)])),
+            Node::Str(a) | Node::Num(a) => return one(Val::Str(smallvec![Part::Lit(a)])),
             Node::Opaque => return one(Val::Unknown),
             _ => {}
         }
@@ -299,7 +298,10 @@ impl<'w> Eval<'w> {
         let kept = if free {
             self.memo.borrow().get(&at).cloned()
         } else {
-            self.local.borrow().get(&key).map(|(v, o, _)| (v.clone(), o.clone()))
+            self.local
+                .borrow()
+                .get(&key)
+                .map(|(v, o, _)| (v.clone(), o.clone()))
         };
         if let Some((v, opens)) = kept {
             opens.into_iter().for_each(|f| self.open(f));
@@ -322,7 +324,9 @@ impl<'w> Eval<'w> {
             if free {
                 self.memo.borrow_mut().insert(at, (v.clone(), opens));
             } else {
-                self.local.borrow_mut().insert(key, (v.clone(), opens, env.clone()));
+                self.local
+                    .borrow_mut()
+                    .insert(key, (v.clone(), opens, env.clone()));
             }
         }
         v
@@ -369,17 +373,24 @@ impl<'w> Eval<'w> {
                 }
                 let mut out = Vals::new();
                 if truth.iter().any(|t| *t != Some(false)) {
-                    self.eval(here(a), env).into_iter().for_each(|v| add(&mut out, v));
+                    self.eval(here(a), env)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                 }
                 if truth.iter().any(|t| *t != Some(true)) {
-                    self.eval(here(b), env).into_iter().for_each(|v| add(&mut out, v));
+                    self.eval(here(b), env)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                 }
                 out
             }
             Node::Not(a) => {
                 let mut out = Vals::new();
                 for v in self.eval(here(a), env) {
-                    add(&mut out, self.truth(&v).map_or(Val::Unknown, |t| Val::Bool(!t)));
+                    add(
+                        &mut out,
+                        self.truth(&v).map_or(Val::Unknown, |t| Val::Bool(!t)),
+                    );
                 }
                 out
             }
@@ -423,13 +434,26 @@ impl<'w> Eval<'w> {
                 }
                 let mut out = Vals::new();
                 for v in self.eval(here(o), env) {
-                    self.member(&v, key).into_iter().for_each(|v| add(&mut out, v));
+                    self.member(&v, key)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                 }
                 // a framework puts more on the `this` of an object's methods
                 if out.iter().any(|v| matches!(v, Val::Undef)) && self.is_own(here(o)) {
-                    out = out.into_iter().map(|v| if matches!(v, Val::Undef) { Val::Unknown } else { v }).collect();
+                    out = out
+                        .into_iter()
+                        .map(|v| {
+                            if matches!(v, Val::Undef) {
+                                Val::Unknown
+                            } else {
+                                v
+                            }
+                        })
+                        .collect();
                 }
-                if out.iter().all(|v| matches!(v, Val::Unknown | Val::Undef | Val::Open(_)))
+                if out
+                    .iter()
+                    .all(|v| matches!(v, Val::Unknown | Val::Undef | Val::Open(_)))
                     && let Some(Some(shared)) = self.w.shared.get(&key)
                 {
                     return self.eval(*shared, &None);
@@ -448,14 +472,18 @@ impl<'w> Eval<'w> {
                                     _ => None,
                                 };
                                 match i.map(|i| a.get(i)) {
-                                    Some(Some(v)) => v.iter().for_each(|v| add(&mut out, v.clone())),
+                                    Some(Some(v)) => {
+                                        v.iter().for_each(|v| add(&mut out, v.clone()));
+                                    }
                                     Some(None) => add(&mut out, Val::Undef),
                                     None => add(&mut out, Val::Unknown),
                                 }
                             }
                             (o, Val::Str(t)) => match t[..] {
                                 [Part::Lit(key)] => {
-                                    self.member(o, key).into_iter().for_each(|v| add(&mut out, v));
+                                    self.member(o, key)
+                                        .into_iter()
+                                        .for_each(|v| add(&mut out, v));
                                 }
                                 _ => add(&mut out, Val::Unknown),
                             },
@@ -478,7 +506,9 @@ impl<'w> Eval<'w> {
                         PropKind::Spread => Entry::Spread(self.eval(here(p.value), env)),
                         PropKind::Computed(key) => match &self.eval(here(key), env)[..] {
                             [Val::Str(t)] => match t[..] {
-                                [Part::Lit(key)] => Entry::Member(key, here(p.value), env.clone(), false),
+                                [Part::Lit(key)] => {
+                                    Entry::Member(key, here(p.value), env.clone(), false)
+                                }
                                 _ => Entry::Anything,
                             },
                             _ => Entry::Anything,
@@ -518,8 +548,8 @@ impl<'w> Eval<'w> {
                 let owner = s.funcs[f as usize].owner;
                 let mut e = env;
                 while let Some(fr) = e {
-                    let is =
-                        fr.func == here(f) || matches!((owner, fr.class), (Owner::Class(c), Some(d)) if d == here(c));
+                    let is = fr.func == here(f)
+                        || matches!((owner, fr.class), (Owner::Class(c), Some(d)) if d == here(c));
                     if is && let Some(t) = &fr.this {
                         return one(t.clone());
                     }
@@ -538,7 +568,9 @@ impl<'w> Eval<'w> {
                 while let Some(fr) = e {
                     if fr.func == here(f) {
                         return match self.arguments(&fr.args) {
-                            Some(a) => one(Val::Array(Rc::new(a.into_iter().skip(i as usize).collect()))),
+                            Some(a) => one(Val::Array(Rc::new(
+                                a.into_iter().skip(i as usize).collect(),
+                            ))),
                             None => one(Val::Unknown),
                         };
                     }
@@ -551,7 +583,9 @@ impl<'w> Eval<'w> {
                 let mut out = Vals::new();
                 for v in self.eval(here(v), env) {
                     if matches!(v, Val::Undef) {
-                        self.eval(here(d), env).into_iter().for_each(|v| add(&mut out, v));
+                        self.eval(here(d), env)
+                            .into_iter()
+                            .for_each(|v| add(&mut out, v));
                     } else {
                         add(&mut out, v);
                     }
@@ -562,7 +596,14 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn either(&self, a: At, b: At, env: &Env, truth: impl Fn(&Val) -> Option<bool>, and: bool) -> Vals {
+    fn either(
+        &self,
+        a: At,
+        b: At,
+        env: &Env,
+        truth: impl Fn(&Val) -> Option<bool>,
+        and: bool,
+    ) -> Vals {
         let mut out = Vals::new();
         let mut right = false;
         for v in self.eval(a, env) {
@@ -616,7 +657,14 @@ impl<'w> Eval<'w> {
             // what every browser has
             Val::Extern(n) => matches!(
                 self.w.str(*n),
-                "window" | "self" | "globalThis" | "document" | "location" | "navigator" | "fetch" | "XMLHttpRequest"
+                "window"
+                    | "self"
+                    | "globalThis"
+                    | "document"
+                    | "location"
+                    | "navigator"
+                    | "fetch"
+                    | "XMLHttpRequest"
             )
             .then_some(true),
             Val::Unknown | Val::Open(_) | Val::Result(_) | Val::Unreadable => None,
@@ -627,10 +675,12 @@ impl<'w> Eval<'w> {
     // Names.
 
     fn name(&self, at: At, sym: Id, env: &Env) -> Vals {
-        let id = At { file: at.file, id: sym };
+        let id = At {
+            file: at.file,
+            id: sym,
+        };
         match self.w.roles.get(&id) {
-            Some(Role::Module(m)) => return one(Val::Module(*m)),
-            Some(Role::Exports(m)) => return one(Val::Module(*m)),
+            Some(Role::Module(m) | Role::Exports(m)) => return one(Val::Module(*m)),
             Some(Role::Require) => return one(Val::Extern(self.w.k.request)),
             None => {}
         }
@@ -649,7 +699,10 @@ impl<'w> Eval<'w> {
         if let Some((_, v)) = self.folding.borrow().iter().rev().find(|(f, _)| *f == id) {
             return v.clone();
         }
-        let at = |w: &Write| At { file: id.file, id: w.value };
+        let at = |w: &Write| At {
+            file: id.file,
+            id: w.value,
+        };
         let mut v = match &sym.writes[..] {
             [] => return one(Val::Unknown),
             [w] => self.eval(at(w), env),
@@ -658,7 +711,8 @@ impl<'w> Eval<'w> {
                     return one(Val::Unknown);
                 }
                 // the writes before this read, each seeing those before it
-                let mut writes: SmallVec<[&Write; 4]> = all.iter().filter(|w| w.pos < pos).collect();
+                let mut writes: SmallVec<[&Write; 4]> =
+                    all.iter().filter(|w| w.pos < pos).collect();
                 if writes.is_empty() {
                     writes = all.iter().collect();
                 }
@@ -667,12 +721,15 @@ impl<'w> Eval<'w> {
                 let mut past = vec![(writes[0].pos, v.clone())];
                 for w in &writes[1..] {
                     let runs = self.runs(id.file, w, env, Some((id, &past)));
-                    let next =
-                        if runs == Some(false) { Vals::new() } else { self.holding(id, &v, || self.eval(at(w), env)) };
-                    if runs != Some(true) {
-                        next.into_iter().for_each(|n| add(&mut v, n));
+                    let next = if runs == Some(false) {
+                        Vals::new()
                     } else {
+                        self.holding(id, &v, || self.eval(at(w), env))
+                    };
+                    if runs == Some(true) {
                         v = next;
+                    } else {
+                        next.into_iter().for_each(|n| add(&mut v, n));
                     }
                     past.push((w.pos, v.clone()));
                 }
@@ -690,21 +747,38 @@ impl<'w> Eval<'w> {
                         if same && w.write.pos >= pos {
                             continue;
                         }
-                        let runs = if same { self.runs(id.file, &w.write, env, None) } else { None };
+                        let runs = if same {
+                            self.runs(id.file, &w.write, env, None)
+                        } else {
+                            None
+                        };
                         if runs == Some(false) {
                             continue;
                         }
                         changed = true;
                         let value = at(&w.write);
                         entries.push(match (w.key, s.node(w.write.value)) {
-                            _ if !same => w.key.map_or(Entry::Anything, |k| Entry::Known(k, one(Val::Unknown))),
-                            (None, Node::Spread(v)) => Entry::Spread(self.eval(At { file: id.file, id: v }, env)),
+                            _ if !same => w
+                                .key
+                                .map_or(Entry::Anything, |k| Entry::Known(k, one(Val::Unknown))),
+                            (None, Node::Spread(v)) => Entry::Spread(self.eval(
+                                At {
+                                    file: id.file,
+                                    id: v,
+                                },
+                                env,
+                            )),
                             (None, _) => Entry::Anything,
-                            (Some(k), _) => Entry::Member(k, value, env.clone(), runs != Some(true)),
+                            (Some(k), _) => {
+                                Entry::Member(k, value, env.clone(), runs != Some(true))
+                            }
                         });
                     }
                     if changed && entries.len() < 5000 {
-                        *v = Val::Object(Rc::new(Object { site: o.site, entries }));
+                        *v = Val::Object(Rc::new(Object {
+                            site: o.site,
+                            entries,
+                        }));
                     }
                 }
             }
@@ -726,7 +800,13 @@ impl<'w> Eval<'w> {
     /// Whether a write takes place, by the condition it is under.
     /// `past` is what the name written held after each write before this one:
     /// a condition is read as things were when it was tested.
-    fn runs(&self, file: u32, w: &Write, env: &Env, past: Option<(At, &[(u32, Vals)])>) -> Option<bool> {
+    fn runs(
+        &self,
+        file: u32,
+        w: &Write,
+        env: &Env,
+        past: Option<(At, &[(u32, Vals)])>,
+    ) -> Option<bool> {
         let mut sure = true;
         let mut guard = w.guard;
         while guard != TOP {
@@ -738,8 +818,13 @@ impl<'w> Eval<'w> {
                 let mut told = SmallVec::<[Option<bool>; 2]>::new();
                 let test = At { file, id: g.test };
                 let pos = self.w.script(test).pos[g.test as usize];
-                let then = past
-                    .and_then(|(id, p)| p.iter().rev().find(|(at, _)| *at < pos).or(p.first()).map(|(_, v)| (id, v)));
+                let then = past.and_then(|(id, p)| {
+                    p.iter()
+                        .rev()
+                        .find(|(at, _)| *at < pos)
+                        .or(p.first())
+                        .map(|(_, v)| (id, v))
+                });
                 let tested = match then {
                     Some((id, v)) => self.holding(id, v, || self.eval(test, env)),
                     None => self.eval(test, env),
@@ -764,21 +849,36 @@ impl<'w> Eval<'w> {
     /// `f.key`, where the scripts gave `f` that member and it is no object.
     fn written(&self, at: At, sym: Id, key: Atom, env: &Env) -> Option<Vals> {
         let s = self.w.script(at);
-        let id = At { file: at.file, id: sym };
+        let id = At {
+            file: at.file,
+            id: sym,
+        };
         if self.w.roles.contains_key(&id) {
             return None;
         }
         let writes = s.written.get(&sym)?;
-        let mut found = writes.iter().map(|&i| &s.member_writes[i as usize]).filter(|w| w.key == Some(key));
+        let mut found = writes
+            .iter()
+            .map(|&i| &s.member_writes[i as usize])
+            .filter(|w| w.key == Some(key));
         let w = found.next()?;
         if found.next().is_some() || !self.eval_ref_is_function(id, env) {
             return None;
         }
-        Some(self.eval(At { file: at.file, id: w.write.value }, env))
+        Some(self.eval(
+            At {
+                file: at.file,
+                id: w.write.value,
+            },
+            env,
+        ))
     }
 
     fn eval_ref_is_function(&self, id: At, env: &Env) -> bool {
-        matches!(self.symbol(id, env, u32::MAX)[..], [Val::Func(..) | Val::Class(..) | Val::Result(_)])
+        matches!(
+            self.symbol(id, env, u32::MAX)[..],
+            [Val::Func(..) | Val::Class(..) | Val::Result(_)]
+        )
     }
 
     fn imported(&self, file: u32, i: Imported) -> Vals {
@@ -786,7 +886,10 @@ impl<'w> Eval<'w> {
             // a module not read: its parts have names all the same
             let from = self.w.str(i.from);
             return one(Val::Extern(match i.name {
-                Some(n) => self.w.names.get_or_intern(format!("{from}#{}", self.w.str(n))),
+                Some(n) => self
+                    .w
+                    .names
+                    .get_or_intern(format!("{from}#{}", self.w.str(n))),
                 None => self.w.names.get_or_intern(format!("{from}#default")),
             }));
         };
@@ -843,7 +946,11 @@ impl<'w> Eval<'w> {
                     for a in at {
                         self.last(*a).into_iter().for_each(|v| add(&mut out, v));
                     }
-                    return if out.is_empty() { one(Val::Unknown) } else { out };
+                    return if out.is_empty() {
+                        one(Val::Unknown)
+                    } else {
+                        out
+                    };
                 }
                 if key == k.exports {
                     return one(v.clone());
@@ -853,7 +960,8 @@ impl<'w> Eval<'w> {
                         let whole = self.last(at);
                         if key == k.default {
                             // module.exports is what an interop calls default
-                            let own: Vals = whole.iter().flat_map(|v| self.member(v, key)).collect();
+                            let own: Vals =
+                                whole.iter().flat_map(|v| self.member(v, key)).collect();
                             if own.iter().all(|v| matches!(v, Val::Undef | Val::Unknown)) {
                                 return whole;
                             }
@@ -880,8 +988,12 @@ impl<'w> Eval<'w> {
                 }
             }
             Val::File(f) => self.exported(*f, key, 0),
-            Val::Instance(i) => self.field(i.class, key, &i.env, 0).unwrap_or_else(|| one(Val::Unknown)),
-            Val::This(c, env) => self.field(*c, key, env, 0).unwrap_or_else(|| self.abstracted(*c, key, env)),
+            Val::Instance(i) => self
+                .field(i.class, key, &i.env, 0)
+                .unwrap_or_else(|| one(Val::Unknown)),
+            Val::This(c, env) => self
+                .field(*c, key, env, 0)
+                .unwrap_or_else(|| self.abstracted(*c, key, env)),
             Val::Class(c, env) => self.static_member(*c, key, env, 0),
             Val::Extern(name) => self.global_member(*name, key),
             Val::Request => {
@@ -923,7 +1035,10 @@ impl<'w> Eval<'w> {
     fn ended(&self, at: At) -> Vals {
         match self.w.node(at) {
             Node::Ref(sym) => {
-                let id = At { file: at.file, id: sym };
+                let id = At {
+                    file: at.file,
+                    id: sym,
+                };
                 if self.w.roles.contains_key(&id) {
                     return self.eval(at, &None);
                 }
@@ -950,15 +1065,21 @@ impl<'w> Eval<'w> {
             ("location", "protocol") => return one(Val::Str(smallvec![Part::Protocol])),
             ("process.env" | "import.meta.env", _) => return one(Val::Unset),
             // what is neither code nor a client
-            ("location" | "document" | "navigator" | "localStorage" | "sessionStorage" | "Math" | "JSON", _)
-                if key != k.fetch && m != "sendBeacon" && m != "stringify" =>
-            {
+            (
+                "location" | "document" | "navigator" | "localStorage" | "sessionStorage" | "Math"
+                | "JSON",
+                _,
+            ) if key != k.fetch && m != "sendBeacon" && m != "stringify" => {
                 return one(Val::Unknown);
             }
             _ => {}
         }
         // an interop's `a` and a module's default are one thing
-        let m = if n.ends_with("#default") && matches!(m, "default" | "a") { return one(Val::Extern(name)) } else { m };
+        let m = if n.ends_with("#default") && matches!(m, "default" | "a") {
+            return one(Val::Extern(name));
+        } else {
+            m
+        };
         if n.len() > 120 {
             return one(Val::Unknown);
         }
@@ -967,14 +1088,19 @@ impl<'w> Eval<'w> {
 
     /// `o.key`: the last entry that sets it.
     pub fn lookup(&self, o: &Object, key: Atom) -> Vals {
-        if self.rewritten.is_some_and(|r| r.contains(&(o.site, Some(key))) || r.contains(&(o.site, None))) {
+        if self
+            .rewritten
+            .is_some_and(|r| r.contains(&(o.site, Some(key))) || r.contains(&(o.site, None)))
+        {
             return one(Val::Unknown);
         }
         let mut out = Vals::new();
         for e in o.entries.iter().rev() {
             match e {
                 Entry::Member(k, at, env, maybe) if *k == key => {
-                    self.eval(*at, env).into_iter().for_each(|v| add(&mut out, v));
+                    self.eval(*at, env)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                     if !maybe {
                         return out;
                     }
@@ -986,7 +1112,9 @@ impl<'w> Eval<'w> {
                 Entry::Getter(k, at, env) if *k == key => {
                     for f in self.eval(*at, env) {
                         if let Val::Func(f, env) = f {
-                            self.returned(f, &env).into_iter().for_each(|v| add(&mut out, v));
+                            self.returned(f, &env)
+                                .into_iter()
+                                .for_each(|v| add(&mut out, v));
                         }
                     }
                     return out;
@@ -1010,7 +1138,9 @@ impl<'w> Eval<'w> {
                             continue;
                         }
                         let all = vals.len() == 1 && !got.iter().any(|v| matches!(v, Val::Undef));
-                        got.into_iter().filter(|v| !matches!(v, Val::Undef)).for_each(|v| add(&mut out, v));
+                        got.into_iter()
+                            .filter(|v| !matches!(v, Val::Undef))
+                            .for_each(|v| add(&mut out, v));
                         if all {
                             return out;
                         }
@@ -1031,7 +1161,10 @@ impl<'w> Eval<'w> {
     fn field(&self, class: At, key: Atom, env: &Env, deep: u32) -> Option<Vals> {
         let s = self.w.script(class);
         let c = &s.classes[class.id as usize];
-        let here = |id| At { file: class.file, id };
+        let here = |id| At {
+            file: class.file,
+            id,
+        };
         if self.changed.is_some_and(|w| w.contains(&(class, key))) {
             return Some(one(Val::Unknown));
         }
@@ -1040,7 +1173,9 @@ impl<'w> Eval<'w> {
             if m.kind == PropKind::Getter {
                 let mut out = Vals::new();
                 if let Node::Fn(f) = s.node(m.value) {
-                    self.returned(here(f), env).into_iter().for_each(|v| add(&mut out, v));
+                    self.returned(here(f), env)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                 }
                 return Some(out);
             }
@@ -1062,8 +1197,12 @@ impl<'w> Eval<'w> {
                     && !self.w.assigned.contains(&m.key)
             })
         };
-        let writes: SmallVec<[&Write; 2]> =
-            c.fields.iter().filter(|(n, w)| *n == Some(key) && !bound(w) && !idle(w)).map(|(_, w)| w).collect();
+        let writes: SmallVec<[&Write; 2]> = c
+            .fields
+            .iter()
+            .filter(|(n, w)| *n == Some(key) && !bound(w) && !idle(w))
+            .map(|(_, w)| w)
+            .collect();
         let empty = |w: &Write| matches!(s.node(w.value), Node::Undef | Node::Null);
         let set: SmallVec<[&Write; 2]> = writes.iter().copied().filter(|w| !empty(w)).collect();
         match set[..] {
@@ -1074,7 +1213,9 @@ impl<'w> Eval<'w> {
                 let v = self.eval(here(w.value), env);
                 found = match found {
                     // an initial value something may replace later
-                    Some(old) if !in_ctor && !old.iter().all(|v| matches!(v, Val::Undef | Val::Null)) => {
+                    Some(old)
+                        if !in_ctor && !old.iter().all(|v| matches!(v, Val::Undef | Val::Null)) =>
+                    {
                         Some(one(Val::Unknown))
                     }
                     Some(mut old) if w.guard != TOP => {
@@ -1091,7 +1232,9 @@ impl<'w> Eval<'w> {
                         if w.guard == TOP {
                             out.clear();
                         }
-                        self.eval(here(w.value), env).into_iter().for_each(|v| add(&mut out, v));
+                        self.eval(here(w.value), env)
+                            .into_iter()
+                            .for_each(|v| add(&mut out, v));
                     }
                     found = Some(out);
                 } else {
@@ -1106,14 +1249,20 @@ impl<'w> Eval<'w> {
                     Val::Object(o) => {
                         for v in self.lookup(&o, key) {
                             if matches!(v, Val::Undef) {
-                                found.iter().flatten().for_each(|v| add(&mut out, v.clone()));
+                                found
+                                    .iter()
+                                    .flatten()
+                                    .for_each(|v| add(&mut out, v.clone()));
                             } else {
                                 add(&mut out, v);
                             }
                         }
                     }
                     Val::Undef | Val::Null => {
-                        found.iter().flatten().for_each(|v| add(&mut out, v.clone()));
+                        found
+                            .iter()
+                            .flatten()
+                            .for_each(|v| add(&mut out, v.clone()));
                     }
                     Val::Open(f) => add(&mut out, Val::Open(f)),
                     _ => add(&mut out, Val::Unknown),
@@ -1127,7 +1276,11 @@ impl<'w> Eval<'w> {
             && deep < 12
             && let Some((parent, parent_env)) = self.parent(class, env)
         {
-            let env = if env.is_some() { env.clone() } else { parent_env };
+            let env = if env.is_some() {
+                env.clone()
+            } else {
+                parent_env
+            };
             return self.field(parent, key, &env, deep + 1);
         }
         found
@@ -1136,8 +1289,16 @@ impl<'w> Eval<'w> {
     /// A member a class leaves to those that extend it.
     fn abstracted(&self, class: At, key: Atom, env: &Env) -> Vals {
         let mut out = Vals::new();
-        for &c in self.below.and_then(|b| b.get(&class)).into_iter().flatten().take(MANY) {
-            self.member(&Val::This(c, env.clone()), key).into_iter().for_each(|v| add(&mut out, v));
+        for &c in self
+            .below
+            .and_then(|b| b.get(&class))
+            .into_iter()
+            .flatten()
+            .take(MANY)
+        {
+            self.member(&Val::This(c, env.clone()), key)
+                .into_iter()
+                .for_each(|v| add(&mut out, v));
         }
         if out.is_empty() {
             out.push(Val::Unknown);
@@ -1148,7 +1309,15 @@ impl<'w> Eval<'w> {
     /// The class one extends.
     pub fn parent(&self, class: At, env: &Env) -> Option<(At, Env)> {
         let p = self.w.script(class).classes[class.id as usize].parent?;
-        self.eval(At { file: class.file, id: p }, env).into_iter().find_map(|v| match v {
+        self.eval(
+            At {
+                file: class.file,
+                id: p,
+            },
+            env,
+        )
+        .into_iter()
+        .find_map(|v| match v {
             Val::Class(c, e) => Some((c, e)),
             Val::Func(f, e) => self.function_class(f).map(|c| (c, e)),
             _ => None,
@@ -1159,7 +1328,10 @@ impl<'w> Eval<'w> {
     fn function_class(&self, f: At) -> Option<At> {
         match self.w.func(f).owner {
             Owner::Class(c) if self.w.script(f).classes[c as usize].ctor == Some(f.id) => {
-                Some(At { file: f.file, id: c })
+                Some(At {
+                    file: f.file,
+                    id: c,
+                })
             }
             _ => None,
         }
@@ -1169,7 +1341,13 @@ impl<'w> Eval<'w> {
         let s = self.w.script(class);
         for m in &s.classes[class.id as usize].members {
             if m.key == key && m.is_static && m.kind == PropKind::Value {
-                return self.eval(At { file: class.file, id: m.value }, env);
+                return self.eval(
+                    At {
+                        file: class.file,
+                        id: m.value,
+                    },
+                    env,
+                );
             }
         }
         match self.parent(class, env) {
@@ -1215,13 +1393,24 @@ impl<'w> Eval<'w> {
     /// The i-th argument of a call, a spread one seen through. `None` past
     /// the last.
     pub fn given(&self, call: At, i: usize, env: &Env) -> Option<Vals> {
-        let (Node::Call(_, l) | Node::New(_, l)) = self.w.node(call) else { return None };
+        let (Node::Call(_, l) | Node::New(_, l)) = self.w.node(call) else {
+            return None;
+        };
         let list = self.w.script(call).list(l);
-        let spread = list.iter().any(|&a| matches!(self.w.script(call).node(a), Node::Spread(_)));
+        let spread = list
+            .iter()
+            .any(|&a| matches!(self.w.script(call).node(a), Node::Spread(_)));
         if i >= list.len() && !spread {
             return None;
         }
-        let v = self.argument(&Args::Site { call, env: env.clone(), skip: 0 }, i);
+        let v = self.argument(
+            &Args::Site {
+                call,
+                env: env.clone(),
+                skip: 0,
+            },
+            i,
+        );
         (i < list.len() || !matches!(v[..], [Val::Undef | Val::Unknown])).then_some(v)
     }
 
@@ -1244,11 +1433,23 @@ impl<'w> Eval<'w> {
                     {
                         fr = f2.up.clone();
                     }
-                    let Args::Site { call, env: of, skip } = &fr.as_ref()?.args else { return None };
-                    let (Node::Call(_, l) | Node::New(_, l)) = self.w.node(*call) else { return None };
+                    let Args::Site {
+                        call,
+                        env: of,
+                        skip,
+                    } = &fr.as_ref()?.args
+                    else {
+                        return None;
+                    };
+                    let (Node::Call(_, l) | Node::New(_, l)) = self.w.node(*call) else {
+                        return None;
+                    };
                     let arg = *self.w.script(*call).list(l).get(i as usize + skip)?;
-                    at = At { file: call.file, id: arg };
-                    env = of.clone();
+                    at = At {
+                        file: call.file,
+                        id: arg,
+                    };
+                    env.clone_from(of);
                 }
                 _ => return Some((at, env)),
             }
@@ -1262,16 +1463,30 @@ impl<'w> Eval<'w> {
         for _ in 0..20 {
             let s = self.w.script(at);
             let next = match self.w.node(at) {
-                Node::Ref(sym) => match (s.imports.get(&sym), &s.symbols[sym as usize].writes[..]) {
-                    (Some(i), _) => match (self.w.file(at.file, i.from), i.name) {
-                        (Some(f), Some(n)) => self.export_site(f, n, 0),
+                Node::Ref(sym) => {
+                    match (s.imports.get(&sym), &s.symbols[sym as usize].writes[..]) {
+                        (Some(i), _) => match (self.w.file(at.file, i.from), i.name) {
+                            (Some(f), Some(n)) => self.export_site(f, n, 0),
+                            _ => None,
+                        },
+                        (None, [w]) => Some(At {
+                            file: at.file,
+                            id: w.value,
+                        }),
                         _ => None,
+                    }
+                }
+                Node::Global(name) if self.w.global(name).is_none() => {
+                    self.w.undeclared.get(&name).copied().flatten()
+                }
+                Node::Member(o, key) => match self.eval(
+                    At {
+                        file: at.file,
+                        id: o,
                     },
-                    (None, [w]) => Some(At { file: at.file, id: w.value }),
-                    _ => None,
-                },
-                Node::Global(name) if self.w.global(name).is_none() => self.w.undeclared.get(&name).copied().flatten(),
-                Node::Member(o, key) => match self.eval(At { file: at.file, id: o }, &None)[..] {
+                    &None,
+                )[..]
+                {
                     [Val::Module(m)] => {
                         let m = &self.w.modules[m as usize];
                         match m.exports.get(&key).map(|e| &e[..]) {
@@ -1283,7 +1498,10 @@ impl<'w> Eval<'w> {
                     [Val::Interop(ref m)] if key == self.w.k.a => match **m {
                         Val::Module(m) => {
                             let m = &self.w.modules[m as usize];
-                            m.exports.get(&self.w.k.default).and_then(|e| e.first().copied()).or(m.whole)
+                            m.exports
+                                .get(&self.w.k.default)
+                                .and_then(|e| e.first().copied())
+                                .or(m.whole)
                         }
                         _ => None,
                     },
@@ -1308,7 +1526,9 @@ impl<'w> Eval<'w> {
         let s = &self.w.scripts[file as usize];
         match s.exports.get(&name) {
             Some(Exported::Value(id)) => Some(At { file, id: *id }),
-            Some(Exported::From(i)) if deep < 20 => self.export_site(self.w.file(file, i.from)?, i.name?, deep + 1),
+            Some(Exported::From(i)) if deep < 20 => {
+                self.export_site(self.w.file(file, i.from)?, i.name?, deep + 1)
+            }
             _ => None,
         }
     }
@@ -1317,13 +1537,18 @@ impl<'w> Eval<'w> {
     /// called turns out to be.
     pub fn made(&self, at: At) -> Option<Rc<Client>> {
         let at = self.trace(at);
-        let (Node::Call(callee, l) | Node::New(callee, l)) = self.w.node(at) else { return None };
+        let (Node::Call(callee, l) | Node::New(callee, l)) = self.w.node(at) else {
+            return None;
+        };
         let s = self.w.script(at);
         let list = s.list(l);
         let mut create = false;
         if let Node::Member(o, name) = s.node(callee) {
             if name == self.w.k.url && list.len() == 1 {
-                let c = self.made(At { file: at.file, id: o })?;
+                let c = self.made(At {
+                    file: at.file,
+                    id: o,
+                })?;
                 let below = self.method(&Val::Client(c), name, list, at, &None)?;
                 return match below.into_iter().next()? {
                     Val::Client(c) => Some(c),
@@ -1348,14 +1573,24 @@ impl<'w> Eval<'w> {
                 };
                 let list = s.list(l);
                 let list = list.get(*skip..).unwrap_or_default();
-                if list.iter().take(i + 1).any(|&a| matches!(s.node(a), Node::Spread(_))) {
+                if list
+                    .iter()
+                    .take(i + 1)
+                    .any(|&a| matches!(s.node(a), Node::Spread(_)))
+                {
                     return match self.arguments(args) {
                         Some(a) => a.get(i).cloned().unwrap_or_else(|| one(Val::Undef)),
                         None => one(Val::Unknown),
                     };
                 }
                 match list.get(i) {
-                    Some(&a) => self.eval(At { file: call.file, id: a }, env),
+                    Some(&a) => self.eval(
+                        At {
+                            file: call.file,
+                            id: a,
+                        },
+                        env,
+                    ),
                     None => one(Val::Undef),
                 }
             }
@@ -1368,10 +1603,18 @@ impl<'w> Eval<'w> {
             Args::Given(v) => Some(v.clone()),
             Args::Site { call, env, skip } => {
                 let s = self.w.script(*call);
-                let (Node::Call(_, l) | Node::New(_, l)) = s.node(call.id) else { return None };
+                let (Node::Call(_, l) | Node::New(_, l)) = s.node(call.id) else {
+                    return None;
+                };
                 let mut out = Vec::new();
                 for &a in s.list(l).get(*skip..).unwrap_or_default() {
-                    let v = self.eval(At { file: call.file, id: a }, env);
+                    let v = self.eval(
+                        At {
+                            file: call.file,
+                            id: a,
+                        },
+                        env,
+                    );
                     if matches!(s.node(a), Node::Spread(_)) {
                         match &v[..] {
                             [Val::Array(a)] => out.extend(a.iter().cloned()),
@@ -1390,7 +1633,15 @@ impl<'w> Eval<'w> {
     fn returned(&self, f: At, env: &Env) -> Vals {
         let mut out = Vals::new();
         for &r in &self.w.func(f).returns {
-            self.eval(At { file: f.file, id: r }, env).into_iter().for_each(|v| add(&mut out, v));
+            self.eval(
+                At {
+                    file: f.file,
+                    id: r,
+                },
+                env,
+            )
+            .into_iter()
+            .for_each(|v| add(&mut out, v));
         }
         if out.is_empty() {
             out.push(Val::Undef);
@@ -1410,7 +1661,10 @@ impl<'w> Eval<'w> {
             return up;
         }
         let class = match self.w.func(func).owner {
-            Owner::Class(c) if this.is_some() => Some(At { file: func.file, id: c }),
+            Owner::Class(c) if this.is_some() => Some(At {
+                file: func.file,
+                id: c,
+            }),
             _ => None,
         };
         let up = match &this {
@@ -1418,7 +1672,13 @@ impl<'w> Eval<'w> {
             Some(Val::Instance(i)) if up.is_none() => i.env.clone(),
             _ => up,
         };
-        Some(Rc::new(Frame { func, args, this, class, up }))
+        Some(Rc::new(Frame {
+            func,
+            args,
+            this,
+            class,
+            up,
+        }))
     }
 
     fn apply(&self, f: At, fenv: &Env, args: Args, this: Option<Val>) -> Vals {
@@ -1439,7 +1699,11 @@ impl<'w> Eval<'w> {
         let here = |id| At { file: at.file, id };
         let list = s.list(args);
         let arg = |i: usize| list.get(i).map(|&a| self.eval(here(a), env));
-        let site = |skip| Args::Site { call: at, env: env.clone(), skip };
+        let site = |skip| Args::Site {
+            call: at,
+            env: env.clone(),
+            skip,
+        };
 
         // require(id), and require.n(module)
         if let Some(v) = self.require(at, callee, list, env) {
@@ -1463,7 +1727,9 @@ impl<'w> Eval<'w> {
                             match f {
                                 Val::Func(f, fenv) => {
                                     let this = this_for(v);
-                                    self.apply(f, &fenv, site(0), this).into_iter().for_each(|v| add(&mut out, v));
+                                    self.apply(f, &fenv, site(0), this)
+                                        .into_iter()
+                                        .for_each(|v| add(&mut out, v));
                                 }
                                 _ => add(&mut out, Val::Result(at)),
                             }
@@ -1471,7 +1737,9 @@ impl<'w> Eval<'w> {
                     }
                 }
             }
-            if out.iter().all(|v| matches!(v, Val::Unknown | Val::Result(_) | Val::Undef))
+            if out
+                .iter()
+                .all(|v| matches!(v, Val::Unknown | Val::Result(_) | Val::Undef))
                 && let Some(c) = self.client(at, list, env, &objects, false)
             {
                 return one(c);
@@ -1482,14 +1750,21 @@ impl<'w> Eval<'w> {
         for f in self.eval(callee, env) {
             match f {
                 Val::Func(f, fenv) => {
-                    self.apply(f, &fenv, site(0), None).into_iter().for_each(|v| add(&mut out, v));
+                    self.apply(f, &fenv, site(0), None)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                 }
                 Val::Interop(m) => {
-                    self.member(&Val::Interop(m), k.a).into_iter().for_each(|v| add(&mut out, v));
+                    self.member(&Val::Interop(m), k.a)
+                        .into_iter()
+                        .for_each(|v| add(&mut out, v));
                 }
                 Val::Extern(name) => {
                     let v = match (self.w.str(name), arg(0)) {
-                        ("String" | "Object" | "encodeURIComponent" | "encodeURI" | "decodeURI", Some(v)) => v,
+                        (
+                            "String" | "Object" | "encodeURIComponent" | "encodeURI" | "decodeURI",
+                            Some(v),
+                        ) => v,
                         _ => one(Val::Result(at)),
                     };
                     v.into_iter().for_each(|v| add(&mut out, v));
@@ -1497,7 +1772,10 @@ impl<'w> Eval<'w> {
                 _ => add(&mut out, Val::Result(at)),
             }
         }
-        if out.iter().all(|v| matches!(v, Val::Unknown | Val::Result(_) | Val::Undef)) {
+        if out
+            .iter()
+            .all(|v| matches!(v, Val::Unknown | Val::Result(_) | Val::Undef))
+        {
             if let Some(c) = self.client(at, list, env, &[], false) {
                 return one(c);
             }
@@ -1526,17 +1804,26 @@ impl<'w> Eval<'w> {
         let k = &self.w.k;
         let is_require = |n: At| match self.w.node(n) {
             Node::Ref(sym) => {
-                let id = At { file: n.file, id: sym };
+                let id = At {
+                    file: n.file,
+                    id: sym,
+                };
                 matches!(self.w.roles.get(&id), Some(Role::Require))
                     || !self.w.requires.is_empty()
-                        && self.w.script(n).symbols[sym as usize].writes.iter().any(|w| {
-                            matches!(self.w.script(n).node(w.value), Node::Fn(f)
-                                if self.w.requires.contains_key(&At { file: n.file, id: f }))
-                        })
+                        && self.w.script(n).symbols[sym as usize]
+                            .writes
+                            .iter()
+                            .any(|w| {
+                                matches!(self.w.script(n).node(w.value), Node::Fn(f)
+                                if self.w.requires.contains(&At { file: n.file, id: f }))
+                            })
             }
             _ => false,
         };
-        let first = At { file: at.file, id: *list.first()? };
+        let first = At {
+            file: at.file,
+            id: *list.first()?,
+        };
         match self.w.node(callee) {
             Node::Ref(_) if is_require(callee) => {
                 let (Node::Num(key) | Node::Str(key)) = self.w.node(first) else {
@@ -1545,22 +1832,36 @@ impl<'w> Eval<'w> {
                 Some(self.required(at.file, key))
             }
             Node::Global(g) if self.w.str(g) == "require" => {
-                let Node::Str(key) = self.w.node(first) else { return Some(one(Val::Unknown)) };
+                let Node::Str(key) = self.w.node(first) else {
+                    return Some(one(Val::Unknown));
+                };
                 Some(self.required(at.file, key))
             }
             Node::Member(o, name) => {
-                let o = At { file: at.file, id: o };
+                let o = At {
+                    file: at.file,
+                    id: o,
+                };
                 if is_require(o) && (name == k.n || name == k.t) {
                     return Some(
                         self.eval(first, env)
                             .into_iter()
-                            .map(|m| if name == k.n { Val::Interop(Rc::new(m)) } else { m })
+                            .map(|m| {
+                                if name == k.n {
+                                    Val::Interop(Rc::new(m))
+                                } else {
+                                    m
+                                }
+                            })
                             .collect(),
                     );
                 }
                 // Turbopack's context
                 if let Node::Ref(sym) = self.w.node(o)
-                    && let Some(Role::Module(_)) = self.w.roles.get(&At { file: at.file, id: sym })
+                    && let Some(Role::Module(_)) = self.w.roles.get(&At {
+                        file: at.file,
+                        id: sym,
+                    })
                     && matches!(self.w.str(name), "i" | "r")
                     && let Node::Num(key) | Node::Str(key) = self.w.node(first)
                 {
@@ -1577,18 +1878,30 @@ impl<'w> Eval<'w> {
             Some([m]) => one(Val::Module(*m)),
             // two builds use one id: the one of this script, if it has one
             Some(all) => {
-                let own = all.iter().find(|&&m| self.w.modules[m as usize].func.is_some_and(|f| f.file == file));
+                let own = all.iter().find(|&&m| {
+                    self.w.modules[m as usize]
+                        .func
+                        .is_some_and(|f| f.file == file)
+                });
                 // or one module, that a bundler put in many chunks
                 let own = own.or_else(|| {
                     let of = |m: u32| &self.w.modules[m as usize].exports;
                     let first = of(all[0]);
-                    let named = first.keys().any(|k| self.w.str(*k).len() > 3 && *k != self.w.k.default);
-                    let same = |m: u32| of(m).len() == first.len() && first.keys().all(|k| of(m).contains_key(k));
+                    let named = first
+                        .keys()
+                        .any(|k| self.w.str(*k).len() > 3 && *k != self.w.k.default);
+                    let same = |m: u32| {
+                        of(m).len() == first.len() && first.keys().all(|k| of(m).contains_key(k))
+                    };
                     (named && all.iter().all(|&m| same(m))).then_some(&all[0])
                 });
                 one(own.map_or(Val::Unknown, |m| Val::Module(*m)))
             }
-            None => one(Val::Extern(self.w.names.get_or_intern(format!("{}#default", self.w.str(key))))),
+            None => one(Val::Extern(
+                self.w
+                    .names
+                    .get_or_intern(format!("{}#default", self.w.str(key))),
+            )),
         }
     }
 
@@ -1621,7 +1934,9 @@ impl<'w> Eval<'w> {
                         Some([Val::Str(p)]) => whole(p).map(str::to_owned),
                         _ => None,
                     };
-                    let Some(p) = of else { return Some(one(Val::Unknown)) };
+                    let Some(p) = of else {
+                        return Some(one(Val::Unknown));
+                    };
                     // the end that is asked about is enough
                     let end = |part: Option<&Part>, is: fn(&str, &str) -> bool| match part {
                         _ if p.is_empty() => Some(true),
@@ -1679,8 +1994,13 @@ impl<'w> Eval<'w> {
                 }
                 if name == k.map {
                     let f = arg(0)?;
-                    let [Val::Func(f, fenv)] = &f[..] else { return Some(one(Val::Unknown)) };
-                    let items = a.iter().map(|i| self.apply(*f, fenv, Args::Given(vec![i.clone()]), None)).collect();
+                    let [Val::Func(f, fenv)] = &f[..] else {
+                        return Some(one(Val::Unknown));
+                    };
+                    let items = a
+                        .iter()
+                        .map(|i| self.apply(*f, fenv, Args::Given(vec![i.clone()]), None))
+                        .collect();
                     return Some(one(Val::Array(Rc::new(items))));
                 }
                 if name == k.concat {
@@ -1700,8 +2020,14 @@ impl<'w> Eval<'w> {
                     return Some(one(v.clone()));
                 }
                 if name == k.call {
-                    let this = arg(0).and_then(|v| v.into_iter().next()).and_then(|v| this_for(&v));
-                    let args = Args::Site { call: at, env: env.clone(), skip: 1 };
+                    let this = arg(0)
+                        .and_then(|v| v.into_iter().next())
+                        .and_then(|v| this_for(&v));
+                    let args = Args::Site {
+                        call: at,
+                        env: env.clone(),
+                        skip: 1,
+                    };
                     return Some(self.apply(*f, fenv, args, this));
                 }
                 None
@@ -1722,7 +2048,11 @@ impl<'w> Eval<'w> {
                             Base::None => Base::Known(t),
                             Base::Unknown => Base::Unknown,
                         };
-                        out.push(Val::Client(Rc::new(Client { base, whole: true, ..(**c).clone() })));
+                        out.push(Val::Client(Rc::new(Client {
+                            base,
+                            whole: true,
+                            ..(**c).clone()
+                        })));
                     }
                     return Some(out);
                 }
@@ -1752,7 +2082,10 @@ impl<'w> Eval<'w> {
         for p in t {
             match (out.last_mut(), p) {
                 (Some(Part::Lit(a)), Part::Lit(b)) => {
-                    *a = self.w.names.get_or_intern([self.w.str(*a), self.w.str(*b)].concat());
+                    *a = self
+                        .w
+                        .names
+                        .get_or_intern([self.w.str(*a), self.w.str(*b)].concat());
                 }
                 _ => out.push(*p),
             }
@@ -1763,7 +2096,9 @@ impl<'w> Eval<'w> {
     /// `text.replace(pattern, with)`: read where the pattern is a string found
     /// in one known piece; another leaves the text, or makes it unknown.
     fn replaced(&self, t: &Text, pattern: Option<At>, with: Option<Vals>, env: &Env) -> Vals {
-        let Some(pattern) = pattern else { return one(Val::Unknown) };
+        let Some(pattern) = pattern else {
+            return one(Val::Unknown);
+        };
         if let Node::Regex(r) = self.w.node(self.trace(pattern)) {
             let with = with.as_deref().and_then(|w| match w {
                 [Val::Str(t)] => match t[..] {
@@ -1820,26 +2155,44 @@ impl<'w> Eval<'w> {
             [Val::Extern(n)] => Some(*n),
             _ => None,
         };
-        let make = |base| Some(Val::Client(Rc::new(Client { site: at, base, from, whole: false })));
+        let make = |base| {
+            Some(Val::Client(Rc::new(Client {
+                site: at,
+                base,
+                from,
+                whole: false,
+            })))
+        };
         let Some(&first) = list.first() else {
             return if create { make(Base::None) } else { None };
         };
-        let first = At { file: at.file, id: first };
+        let first = At {
+            file: at.file,
+            id: first,
+        };
         for v in self.eval(first, env) {
             match v {
                 Val::Object(o) => {
-                    let names = [Some(k.base_url), Some(k.base_url2), Some(k.prefix_url), create.then_some(k.prefix)];
+                    let names = [
+                        Some(k.base_url),
+                        Some(k.base_url2),
+                        Some(k.prefix_url),
+                        create.then_some(k.prefix),
+                    ];
                     let mut unknown = false;
                     for name in names.into_iter().flatten() {
                         let written = has(&o, name);
                         let v = self.lookup(&o, name);
                         match &v[..] {
-                            [Val::Undef] => continue,
+                            [Val::Undef] => {}
                             [Val::Str(t)] => return make(Base::Known(t.clone())),
                             _ if written => return make(Base::Unknown),
                             [Val::Open(_)] => return make(Base::Unknown),
                             // `{timeout, ...options}`: a call of the function tells
-                            _ if create && let Some(open) = v.iter().find(|v| matches!(v, Val::Open(_))) => {
+                            _ if create
+                                && let Some(open) =
+                                    v.iter().find(|v| matches!(v, Val::Open(_))) =>
+                            {
                                 return Some(open.clone());
                             }
                             _ => unknown = true,
@@ -1855,7 +2208,9 @@ impl<'w> Eval<'w> {
                 }
                 Val::Str(t) if !create && list.len() <= 2 => {
                     // wretch("/api")
-                    let Some(Part::Lit(a)) = t.first() else { return None };
+                    let Some(Part::Lit(a)) = t.first() else {
+                        return None;
+                    };
                     let a = self.w.str(*a);
                     let address = a.starts_with('/') && a.len() > 1 && !a.contains('.')
                         || a.starts_with("http://")
@@ -1867,7 +2222,9 @@ impl<'w> Eval<'w> {
                     }
                     return None;
                 }
-                Val::Unknown | Val::Extern(_) | Val::Result(_) if create => return Some(Val::Unreadable),
+                Val::Unknown | Val::Extern(_) | Val::Result(_) if create => {
+                    return Some(Val::Unreadable);
+                }
                 Val::Open(f) if create => return Some(Val::Open(f)),
                 _ => {}
             }
@@ -1879,18 +2236,27 @@ impl<'w> Eval<'w> {
     /// a copy, which says nothing the other does not.
     pub fn copied(&self, at: At, class: At) -> Option<At> {
         let s = self.w.script(at);
-        let Node::New(_, args) = s.node(at.id) else { return None };
+        let Node::New(_, args) = s.node(at.id) else {
+            return None;
+        };
         let made = self.w.script(class);
         let c = &made.classes[class.id as usize];
         let ctor = c.ctor?;
         let params = &made.funcs[ctor as usize].param_syms;
         s.list(args).iter().zip(params).find_map(|(&arg, &sym)| {
-            let Node::Member(o, read) = s.node(arg) else { return None };
+            let Node::Member(o, read) = s.node(arg) else {
+                return None;
+            };
             let same = sym != TOP
                 && c.fields.iter().any(|(key, w)| {
-                    *key == Some(read) && w.func == ctor && matches!(made.node(w.value), Node::Ref(r) if r == sym)
+                    *key == Some(read)
+                        && w.func == ctor
+                        && matches!(made.node(w.value), Node::Ref(r) if r == sym)
                 });
-            same.then_some(At { file: at.file, id: o })
+            same.then_some(At {
+                file: at.file,
+                id: o,
+            })
         })
     }
 
@@ -1903,7 +2269,7 @@ impl<'w> Eval<'w> {
                 Val::Func(f, e) => self.function_class(*f).map(|c| (c, e.clone())),
                 Val::Extern(n) if self.w.str(*n) == "URL" => {
                     let here = |id| At { file: at.file, id };
-                    let path = list.first().map(|&a| self.eval(here(a), env)).unwrap_or_default();
+                    let path = list.first().map_or_default(|&a| self.eval(here(a), env));
                     let base = list.get(1).map(|&a| self.eval(here(a), env));
                     for t in self.texts(&path) {
                         let absolute = matches!(t.first(), Some(Part::Origin))
@@ -1926,7 +2292,11 @@ impl<'w> Eval<'w> {
             };
             match class {
                 Some((class, _)) if let Some(from) = self.copied(at, class) => {
-                    match self.eval(from, env).into_iter().find(|v| matches!(v, Val::Instance(i) if i.class == class)) {
+                    match self
+                        .eval(from, env)
+                        .into_iter()
+                        .find(|v| matches!(v, Val::Instance(i) if i.class == class))
+                    {
                         Some(v) => add(&mut out, v),
                         None => add(&mut out, Val::This(class, env.clone())),
                     }
@@ -2009,12 +2379,22 @@ impl<'w> Eval<'w> {
             }
         }
         let mut up = cenv.clone();
-        let mut args = Args::Site { call: at, env: env.clone(), skip: 0 };
+        let mut args = Args::Site {
+            call: at,
+            env: env.clone(),
+            skip: 0,
+        };
         for (c, _) in &chain {
             let k = &self.w.script(*c).classes[c.id as usize];
             let Some(ctor) = k.ctor else { continue };
-            let ctor = At { file: c.file, id: ctor };
-            let next = k.super_call.map(|s| At { file: c.file, id: s });
+            let ctor = At {
+                file: c.file,
+                id: ctor,
+            };
+            let next = k.super_call.map(|s| At {
+                file: c.file,
+                id: s,
+            });
             let here = Rc::new(Frame {
                 func: ctor,
                 args: std::mem::replace(&mut args, Args::Given(Vec::new())),
@@ -2024,10 +2404,18 @@ impl<'w> Eval<'w> {
             });
             up = Some(here.clone());
             if let Some(s) = next {
-                args = Args::Site { call: s, env: up.clone(), skip: 0 };
+                args = Args::Site {
+                    call: s,
+                    env: up.clone(),
+                    skip: 0,
+                };
             }
         }
-        Val::Instance(Rc::new(Instance { class, site: at, env: up }))
+        Val::Instance(Rc::new(Instance {
+            class,
+            site: at,
+            env: up,
+        }))
     }
 
     // Strings.
@@ -2070,12 +2458,19 @@ impl<'w> Eval<'w> {
 /// What a replacement by a regular expression does to the slashes of an
 /// address: `/\/+/g` to one, `/\/+$/` to none at the end.
 fn slashes(w: &World, t: &Text, pattern: &str, with: &str) -> Text {
-    let pattern = pattern.replace("[\\/]", "/").replace("[/]", "/").replace("\\/", "/");
+    let pattern = pattern
+        .replace("[\\/]", "/")
+        .replace("[/]", "/")
+        .replace("\\/", "/");
     let lit = |s: &str| Part::Lit(w.names.get_or_intern(s));
     let end = |t: &mut Text, all: bool| {
         while let Some(Part::Lit(a)) = t.last() {
             let s = w.str(*a);
-            let kept = if all { s.trim_end_matches('/') } else { s.strip_suffix('/').unwrap_or(s) };
+            let kept = if all {
+                s.trim_end_matches('/')
+            } else {
+                s.strip_suffix('/').unwrap_or(s)
+            };
             let cut = kept.len() < s.len();
             t.pop();
             if !kept.is_empty() {
@@ -2090,7 +2485,11 @@ fn slashes(w: &World, t: &Text, pattern: &str, with: &str) -> Text {
     let start = |t: &mut Text, all: bool| {
         while let Some(Part::Lit(a)) = t.first() {
             let s = w.str(*a);
-            let kept = if all { s.trim_start_matches('/') } else { s.strip_prefix('/').unwrap_or(s) };
+            let kept = if all {
+                s.trim_start_matches('/')
+            } else {
+                s.strip_prefix('/').unwrap_or(s)
+            };
             let cut = kept.len() < s.len();
             t.remove(0);
             if !kept.is_empty() {
@@ -2113,7 +2512,10 @@ fn slashes(w: &World, t: &Text, pattern: &str, with: &str) -> Text {
             end(&mut out, pattern.contains('+'));
             return out;
         }
-        ("/+" | "//+" | "/{2,}" | "//" | "(/)+" | "(?<!:)/+" | "(?<!:)//+" | "(?<!:)/{2,}", "/")
+        (
+            "/+" | "//+" | "/{2,}" | "//" | "(/)+" | "(?<!:)/+" | "(?<!:)//+" | "(?<!:)/{2,}",
+            "/",
+        )
         | ("([^:]/)/+" | "([^:])/+" | "([^:])//+" | "([^:])/{2,}" | "([^:]/)//+", "$1" | "$1/") => {
             let spared = pattern.contains(':');
             let mut last = ' ';
@@ -2140,7 +2542,11 @@ fn slashes(w: &World, t: &Text, pattern: &str, with: &str) -> Text {
     }
     if with == "/" {
         // `/\/?$/` to "/": exactly one there
-        let there = if pattern.starts_with('^') { 0 } else { out.len() };
+        let there = if pattern.starts_with('^') {
+            0
+        } else {
+            out.len()
+        };
         // `/\/+$/` puts one only where there was one
         if pattern.contains(['?', '*']) || out != *t {
             out.insert(there, lit("/"));
@@ -2151,18 +2557,25 @@ fn slashes(w: &World, t: &Text, pattern: &str, with: &str) -> Text {
 
 /// Puts one environment inside another, unless it is already.
 pub fn stack(inner: &Env, outer: &Env) -> Env {
-    let (Some(f), Some(o)) = (inner, outer) else { return inner.clone().or_else(|| outer.clone()) };
+    let (Some(f), Some(o)) = (inner, outer) else {
+        return inner.clone().or_else(|| outer.clone());
+    };
     if Rc::ptr_eq(f, o) {
         return inner.clone();
     }
-    Some(Rc::new(Frame { up: stack(&f.up, outer), ..(**f).clone() }))
+    Some(Rc::new(Frame {
+        up: stack(&f.up, outer),
+        ..(**f).clone()
+    }))
 }
 
 /// Whether an object writes a member of a name itself.
 pub fn has(o: &Object, name: Atom) -> bool {
     o.entries.iter().any(|e| match e {
         Entry::Member(k, ..) | Entry::Known(k, _) | Entry::Getter(k, ..) => *k == name,
-        Entry::Spread(v) => v.iter().any(|v| matches!(v, Val::Object(o) if has(o, name))),
+        Entry::Spread(v) => v
+            .iter()
+            .any(|v| matches!(v, Val::Object(o) if has(o, name))),
         Entry::Anything => false,
     })
 }

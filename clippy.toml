@@ -1,0 +1,7 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Waiting a guessed duration hides races; each real wait carries an #[expect] with its reason.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "wait for a condition or an event, not a duration" },
+]

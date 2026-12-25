@@ -1,0 +1,30 @@
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# The list is policy, not an inventory: a license no dependency uses yet is fine.
+unused-allowed-license = "allow"
+# CDLA-Permissive-2.0: webpki-roots, Mozilla's list of certificate authorities, as data.
+allow = [
+    "CDLA-Permissive-2.0",
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

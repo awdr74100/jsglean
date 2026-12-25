@@ -3,11 +3,12 @@
 use std::borrow::Cow;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::*;
+use oxc_ast::ast::{Class as ClassTree, *};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::ir::{self, *};
@@ -20,11 +21,16 @@ pub fn lower(url: &str, source: &str, names: &Names) -> Option<Script> {
         return None;
     }
     let program = arena.alloc(parsed.program);
-    let built = SemanticBuilder::new().with_build_nodes(false).build(program);
+    let built = SemanticBuilder::new()
+        .with_build_nodes(false)
+        .build(program);
     let scoping = built.semantic.into_scoping();
     let size = source.len() / 8;
     let mut symbols = Vec::with_capacity(scoping.symbols_len());
-    symbols.resize_with(scoping.symbols_len(), || Symbol { func: TOP, ..Symbol::default() });
+    symbols.resize_with(scoping.symbols_len(), || Symbol {
+        func: TOP,
+        ..Symbol::default()
+    });
     let mut l = Lower {
         scoping: &scoping,
         names,
@@ -43,9 +49,9 @@ pub fn lower(url: &str, source: &str, names: &Names) -> Option<Script> {
             classes: Vec::new(),
             sites: Vec::new(),
             member_writes: Vec::new(),
-            written: Default::default(),
-            imports: Default::default(),
-            exports: Default::default(),
+            written: FxHashMap::default(),
+            imports: FxHashMap::default(),
+            exports: FxHashMap::default(),
             stars: Vec::new(),
             globals: Vec::new(),
             is_module: false,
@@ -59,7 +65,12 @@ pub fn lower(url: &str, source: &str, names: &Names) -> Option<Script> {
         out.globals = scoping
             .symbol_ids()
             .filter(|&s| scoping.symbol_scope_id(s) == root)
-            .map(|s| (names.get_or_intern(scoping.symbol_name(s)), s.index() as Id))
+            .map(|s| {
+                (
+                    names.get_or_intern(scoping.symbol_name(s)),
+                    index(s.index()),
+                )
+            })
             .collect();
     }
     old_classes(&mut out, names);
@@ -94,23 +105,31 @@ impl Lower<'_> {
     fn node(&mut self, n: Node) -> Id {
         self.out.nodes.push(n);
         self.out.pos.push(self.at);
-        (self.out.nodes.len() - 1) as Id
+        index(self.out.nodes.len() - 1)
     }
 
     fn list(&mut self, ids: &[Id]) -> List {
-        let start = self.out.lists.len() as u32;
+        let start = index(self.out.lists.len());
         self.out.lists.extend_from_slice(ids);
-        List { start, len: ids.len() as u32 }
+        List {
+            start,
+            len: index(ids.len()),
+        }
     }
 
     fn write(&self, value: Id) -> Write {
-        Write { value, func: self.func, pos: self.at, guard: self.guard }
+        Write {
+            value,
+            func: self.func,
+            pos: self.at,
+            guard: self.guard,
+        }
     }
 
     /// Reads what runs only if a condition is true, or false.
     fn when<T>(&mut self, test: Id, holds: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.guard;
-        self.guard = self.out.guards.len() as Id;
+        self.guard = index(self.out.guards.len());
         self.out.guards.push(Guard { test, holds, outer });
         let r = f(self);
         self.guard = outer;
@@ -269,19 +288,24 @@ impl Lower<'_> {
     fn function_declaration(&mut self, f: &Function) -> Id {
         let id = self.function(f, Owner::None);
         if let Some(name) = &f.id {
-            let sym = name.symbol_id().index() as Id;
+            let sym = index(name.symbol_id().index());
             // hoisted: written before anything else of its scope
-            let w = Write { value: id, func: self.func, pos: 0, guard: TOP };
+            let w = Write {
+                value: id,
+                func: self.func,
+                pos: 0,
+                guard: TOP,
+            };
             self.declare(sym, &name.name);
             self.out.symbols[sym as usize].writes.push(w);
         }
         id
     }
 
-    fn class_declaration(&mut self, c: &oxc_ast::ast::Class) -> Id {
+    fn class_declaration(&mut self, c: &ClassTree) -> Id {
         let id = self.class(c);
         if let Some(name) = &c.id {
-            let sym = name.symbol_id().index() as Id;
+            let sym = index(name.symbol_id().index());
             let w = self.write(id);
             self.declare(sym, &name.name);
             self.out.symbols[sym as usize].writes.push(w);
@@ -300,7 +324,7 @@ impl Lower<'_> {
                 }
                 None => {
                     if let BindingPattern::BindingIdentifier(b) = &d.id {
-                        self.declare(b.symbol_id().index() as Id, &b.name);
+                        self.declare(index(b.symbol_id().index()), &b.name);
                     }
                 }
             }
@@ -324,10 +348,12 @@ impl Lower<'_> {
                         ImportDeclarationSpecifier::ImportSpecifier(s) => {
                             (&s.local, Some(self.atom(&s.imported.name())))
                         }
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, Some(self.atom("default"))),
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            (&s.local, Some(self.atom("default")))
+                        }
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (&s.local, None),
                     };
-                    let sym = local.symbol_id().index() as Id;
+                    let sym = index(local.symbol_id().index());
                     self.declare(sym, &local.name);
                     self.out.imports.insert(sym, Imported { from, name });
                 }
@@ -337,14 +363,18 @@ impl Lower<'_> {
                 match &e.exported {
                     Some(n) => {
                         let n = self.atom(&n.name());
-                        self.out.exports.insert(n, Exported::From(Imported { from, name: None }));
+                        self.out
+                            .exports
+                            .insert(n, Exported::From(Imported { from, name: None }));
                     }
                     None => self.out.stars.push(from),
                 }
             }
             ModuleDeclaration::ExportDefaultDeclaration(e) => {
                 let id = match &e.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => self.function_declaration(f),
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        self.function_declaration(f)
+                    }
                     ExportDefaultDeclarationKind::ClassDeclaration(c) => self.class_declaration(c),
                     d => match d.as_expression() {
                         Some(e) => self.expr(e),
@@ -364,10 +394,16 @@ impl Lower<'_> {
                         }
                     }
                     Declaration::FunctionDeclaration(f) => {
-                        syms.extend(f.id.as_ref().map(|i| (i.symbol_id().index() as Id, i.name.to_string())));
+                        syms.extend(
+                            f.id.as_ref()
+                                .map(|i| (index(i.symbol_id().index()), i.name.to_string())),
+                        );
                     }
                     Declaration::ClassDeclaration(c) => {
-                        syms.extend(c.id.as_ref().map(|i| (i.symbol_id().index() as Id, i.name.to_string())));
+                        syms.extend(
+                            c.id.as_ref()
+                                .map(|i| (index(i.symbol_id().index()), i.name.to_string())),
+                        );
                     }
                     _ => {}
                 }
@@ -392,7 +428,13 @@ impl Lower<'_> {
                 for s in &e.specifiers {
                     let name = self.atom(&s.exported.name());
                     let local = self.atom(&s.local.name());
-                    self.out.exports.insert(name, Exported::From(Imported { from, name: Some(local) }));
+                    self.out.exports.insert(
+                        name,
+                        Exported::From(Imported {
+                            from,
+                            name: Some(local),
+                        }),
+                    );
                 }
             }
             _ => {}
@@ -405,7 +447,7 @@ impl Lower<'_> {
     fn bind(&mut self, p: &BindingPattern, value: Id) {
         match p {
             BindingPattern::BindingIdentifier(b) => {
-                let sym = b.symbol_id().index() as Id;
+                let sym = index(b.symbol_id().index());
                 self.declare(sym, &b.name);
                 let w = self.write(value);
                 self.out.symbols[sym as usize].writes.push(w);
@@ -465,7 +507,9 @@ impl Lower<'_> {
                     let object = self.node(Node::Global(window));
                     let key = Some(self.atom(&r.name));
                     let write = self.write(value);
-                    self.out.member_writes.push(MemberWrite { object, key, write });
+                    self.out
+                        .member_writes
+                        .push(MemberWrite { object, key, write });
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(o) => {
@@ -527,8 +571,12 @@ impl Lower<'_> {
     fn member_write(&mut self, m: &MemberExpression, value: Id) {
         let at = self.at;
         let (object, key) = match m {
-            MemberExpression::StaticMemberExpression(m) => (self.expr(&m.object), Some(self.atom(&m.property.name))),
-            MemberExpression::PrivateFieldExpression(m) => (self.expr(&m.object), Some(self.private(&m.field.name))),
+            MemberExpression::StaticMemberExpression(m) => {
+                (self.expr(&m.object), Some(self.atom(&m.property.name)))
+            }
+            MemberExpression::PrivateFieldExpression(m) => {
+                (self.expr(&m.object), Some(self.private(&m.field.name)))
+            }
             MemberExpression::ComputedMemberExpression(m) => {
                 let o = self.expr(&m.object);
                 let k = self.expr(&m.expression);
@@ -560,8 +608,10 @@ impl Lower<'_> {
             self.out.classes[c as usize].fields.push((key, write));
             return;
         }
-        let i = self.out.member_writes.len() as u32;
-        self.out.member_writes.push(MemberWrite { object, key, write });
+        let i = index(self.out.member_writes.len());
+        self.out
+            .member_writes
+            .push(MemberWrite { object, key, write });
         if let Node::Ref(sym) = self.out.node(object) {
             self.out.written.entry(sym).or_default().push(i);
         }
@@ -571,8 +621,11 @@ impl Lower<'_> {
     /// a plain function that writes to `this` is a constructor.
     fn own_class(&mut self, f: Id) -> Owner {
         if self.out.funcs[f as usize].owner == Owner::None {
-            self.out.classes.push(ir::Class { ctor: Some(f), ..Default::default() });
-            self.out.funcs[f as usize].owner = Owner::Class(self.out.classes.len() as Id - 1);
+            self.out.classes.push(ir::Class {
+                ctor: Some(f),
+                ..Default::default()
+            });
+            self.out.funcs[f as usize].owner = Owner::Class(index(self.out.classes.len()) - 1);
         }
         self.out.funcs[f as usize].owner
     }
@@ -583,14 +636,16 @@ impl Lower<'_> {
 
     fn symbol(&self, r: &IdentifierReference) -> Option<Id> {
         let id = r.reference_id.get()?;
-        Some(self.scoping.get_reference(id).symbol_id()?.index() as Id)
+        Some(index(self.scoping.get_reference(id).symbol_id()?.index()))
     }
 
     fn reference(&mut self, r: &IdentifierReference) -> Id {
         let n = match self.symbol(r) {
             Some(s) => Node::Ref(s),
             None if r.name == "undefined" => Node::Undef,
-            None if r.name == "arguments" && self.this_func() != TOP => Node::Rest(self.this_func(), 0),
+            None if r.name == "arguments" && self.this_func() != TOP => {
+                Node::Rest(self.this_func(), 0)
+            }
             None => Node::Global(self.atom(&r.name)),
         };
         self.node(n)
@@ -666,7 +721,7 @@ impl Lower<'_> {
             Expression::FunctionExpression(f) => {
                 let id = self.function(f, Owner::None);
                 if let Some(name) = &f.id {
-                    let sym = name.symbol_id().index() as Id;
+                    let sym = index(name.symbol_id().index());
                     self.declare(sym, &name.name);
                     let w = self.write(id);
                     self.out.symbols[sym as usize].writes.push(w);
@@ -759,7 +814,10 @@ impl Lower<'_> {
         self.at = at;
         let id = self.node(n);
         if matches!(n, Node::Call(..) | Node::New(..)) {
-            let site = Site { node: id, func: self.func };
+            let site = Site {
+                node: id,
+                func: self.func,
+            };
             self.out.sites.push(site);
             self.after_call(n, site);
         }
@@ -768,7 +826,9 @@ impl Lower<'_> {
 
     /// Notes what a call may do to the names and objects it is given.
     fn after_call(&mut self, n: Node, site: Site) {
-        let (Node::Call(callee, args) | Node::New(callee, args)) = n else { return };
+        let (Node::Call(callee, args) | Node::New(callee, args)) = n else {
+            return;
+        };
         let args: SmallVec<[Id; 8]> = self.out.list(args).into();
         if let Node::Member(o, name) = self.out.node(callee)
             && self.names.resolve(&name) == "assign"
@@ -784,16 +844,24 @@ impl Lower<'_> {
                         }
                     }
                     Node::Ref(sym) => {
-                        let i = self.out.member_writes.len() as u32;
+                        let i = index(self.out.member_writes.len());
                         let spread = self.node(Node::Spread(s));
                         let write = Write { value: spread, ..w };
-                        self.out.member_writes.push(MemberWrite { object: target, key: None, write });
+                        self.out.member_writes.push(MemberWrite {
+                            object: target,
+                            key: None,
+                            write,
+                        });
                         self.out.written.entry(sym).or_default().push(i);
                     }
                     Node::Member(..) => {
                         let spread = self.node(Node::Spread(s));
                         let write = Write { value: spread, ..w };
-                        self.out.member_writes.push(MemberWrite { object: target, key: None, write });
+                        self.out.member_writes.push(MemberWrite {
+                            object: target,
+                            key: None,
+                            write,
+                        });
                     }
                     _ => {}
                 }
@@ -811,7 +879,7 @@ impl Lower<'_> {
     fn template(&mut self, t: &TemplateLiteral) -> Node {
         let mut ids: SmallVec<[Id; 8]> = SmallVec::new();
         for (i, q) in t.quasis.iter().enumerate() {
-            let text = q.value.cooked.as_ref().map(cow).unwrap_or_default();
+            let text = q.value.cooked.as_ref().map_or_default(cow);
             if !text.is_empty() {
                 let a = self.atom(&text);
                 ids.push(self.node(Node::Str(a)));
@@ -848,15 +916,23 @@ impl Lower<'_> {
         {
             use BinaryOperator as Op;
             let undefined = match (b.operator, t.value.as_str().unwrap_or_default()) {
-                (Op::GreaterThan, "u") | (Op::StrictEquality | Op::Equality, "undefined") => Some(true),
-                (Op::LessThan, "u") | (Op::StrictInequality | Op::Inequality, "undefined") => Some(false),
+                (Op::GreaterThan, "u") | (Op::StrictEquality | Op::Equality, "undefined") => {
+                    Some(true)
+                }
+                (Op::LessThan, "u") | (Op::StrictInequality | Op::Inequality, "undefined") => {
+                    Some(false)
+                }
                 _ => None,
             };
             if let Some(undefined) = undefined {
                 let l = self.expr(&u.argument);
                 let r = self.node(Node::Undef);
                 let e = Node::Equal(l, r);
-                return if undefined { e } else { Node::Not(self.node(e)) };
+                return if undefined {
+                    e
+                } else {
+                    Node::Not(self.node(e))
+                };
             }
         }
         let l = self.expr(&b.left);
@@ -967,12 +1043,18 @@ impl Lower<'_> {
             match p {
                 ObjectPropertyKind::SpreadProperty(s) => {
                     let value = self.expr(&s.argument);
-                    props.push(Prop { key: none, value, kind: PropKind::Spread });
+                    props.push(Prop {
+                        key: none,
+                        value,
+                        kind: PropKind::Spread,
+                    });
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
                     let key = self.key(&p.key);
                     let value = match &p.value {
-                        Expression::FunctionExpression(f) if f.id.is_none() => self.function(f, Owner::Object(id)),
+                        Expression::FunctionExpression(f) if f.id.is_none() => {
+                            self.function(f, Owner::Object(id))
+                        }
                         e => self.expr(e),
                     };
                     props.push(self.prop(key, value, PropKind::Value));
@@ -989,8 +1071,8 @@ impl Lower<'_> {
                 }
             }
         }
-        let start = self.out.props.len() as u32;
-        let len = props.len() as u32;
+        let start = index(self.out.props.len());
+        let len = index(props.len());
         self.out.props.append(&mut props);
         self.out.nodes[id as usize] = Node::Object(List { start, len });
         self.at = at;
@@ -1000,40 +1082,48 @@ impl Lower<'_> {
     fn prop(&self, key: Result<Atom, Id>, value: Id, kind: PropKind) -> Prop {
         match key {
             Ok(key) => Prop { key, value, kind },
-            Err(k) => Prop { key: self.atom(""), value, kind: PropKind::Computed(k) },
+            Err(k) => Prop {
+                key: self.atom(""),
+                value,
+                kind: PropKind::Computed(k),
+            },
         }
     }
 
     // Functions and classes.
 
     fn enter(&mut self, owner: Owner, arrow: bool, params: &FormalParameters) -> (Id, Id, u32) {
-        let id = self.out.funcs.len() as Id;
+        let id = index(self.out.funcs.len());
         self.out.funcs.push(Func {
             parent: self.func,
-            params: params.items.len() as u32,
+            params: index(params.items.len()),
             returns: SmallVec::new(),
             owner,
             arrow,
             param_syms: SmallVec::new(),
             name: None,
         });
-        let saved = (id, std::mem::replace(&mut self.func, id), std::mem::replace(&mut self.guard, TOP));
+        let saved = (
+            id,
+            std::mem::replace(&mut self.func, id),
+            std::mem::replace(&mut self.guard, TOP),
+        );
         for (i, p) in params.items.iter().enumerate() {
             self.at = p.span.start;
-            let mut value = self.node(Node::Param(id, i as u32));
+            let mut value = self.node(Node::Param(id, index(i)));
             if let Some(d) = &p.initializer {
                 let d = self.maybe(|l| l.expr(d));
                 value = self.node(Node::Default(value, d));
             }
             let sym = match &p.pattern {
-                BindingPattern::BindingIdentifier(b) => b.symbol_id().index() as Id,
+                BindingPattern::BindingIdentifier(b) => index(b.symbol_id().index()),
                 _ => TOP,
             };
             self.out.funcs[id as usize].param_syms.push(sym);
             self.bind(&p.pattern, value);
         }
         if let Some(r) = &params.rest {
-            let value = self.node(Node::Rest(id, params.items.len() as u32));
+            let value = self.node(Node::Rest(id, index(params.items.len())));
             self.bind(&r.rest.argument, value);
         }
         saved
@@ -1054,7 +1144,8 @@ impl Lower<'_> {
         if let Some(b) = &f.body {
             self.statements(&b.statements);
         }
-        self.out.funcs[saved.0 as usize].name = f.id.as_ref().map(|i| self.names.get_or_intern(&*i.name));
+        self.out.funcs[saved.0 as usize].name =
+            f.id.as_ref().map(|i| self.names.get_or_intern(&*i.name));
         self.leave(saved)
     }
 
@@ -1072,16 +1163,21 @@ impl Lower<'_> {
         self.leave(saved)
     }
 
-    fn class(&mut self, c: &oxc_ast::ast::Class) -> Id {
+    fn class(&mut self, c: &ClassTree) -> Id {
         let parent = c.heritage.as_ref().map(|h| self.expr(&h.expression));
-        let class = self.out.classes.len() as Id;
-        self.out.classes.push(ir::Class { parent, ..Default::default() });
+        let class = index(self.out.classes.len());
+        self.out.classes.push(ir::Class {
+            parent,
+            ..Default::default()
+        });
         for e in &c.body.body {
             match e {
                 ClassElement::MethodDefinition(m) => {
                     let key = self.key(&m.key);
                     let value = self.function(&m.value, Owner::Class(class));
-                    let Node::Fn(f) = self.out.node(value) else { continue };
+                    let Node::Fn(f) = self.out.node(value) else {
+                        continue;
+                    };
                     if m.kind == MethodDefinitionKind::Constructor {
                         self.out.classes[class as usize].ctor = Some(f);
                         continue;
@@ -1103,7 +1199,7 @@ impl Lower<'_> {
                 ClassElement::PropertyDefinition(p) => {
                     let key = self.key(&p.key);
                     // an initializer runs as a method would, with its `this`
-                    let id = self.out.funcs.len() as Id;
+                    let id = index(self.out.funcs.len());
                     self.out.funcs.push(Func {
                         parent: self.func,
                         params: 0,
@@ -1140,7 +1236,8 @@ impl Lower<'_> {
 
 /// A JavaScript string as text: a lone surrogate has no other form.
 fn cow<'a>(s: &oxc_str::JSStr<'a>) -> Cow<'a, str> {
-    s.as_str().map_or_else(|| s.display().to_string().into(), Cow::Borrowed)
+    s.as_str()
+        .map_or_else(|| s.display().to_string().into(), Cow::Borrowed)
 }
 
 fn number(n: f64) -> String {
@@ -1150,7 +1247,7 @@ fn number(n: f64) -> String {
 fn bound(p: &BindingPattern, out: &mut Vec<(Id, String)>) {
     match p {
         BindingPattern::BindingIdentifier(b) => {
-            out.push((b.symbol_id().index() as Id, b.name.to_string()));
+            out.push((index(b.symbol_id().index()), b.name.to_string()));
         }
         BindingPattern::ObjectPattern(o) => {
             for p in &o.properties {
@@ -1175,7 +1272,10 @@ fn bound(p: &BindingPattern, out: &mut Vec<(Id, String)>) {
 /// the lists of `{key, value}` compilers hand to a helper beside the class.
 fn old_classes(s: &mut Script, names: &Names) {
     let prototype = names.get_or_intern_static("prototype");
-    let (key, value) = (names.get_or_intern_static("key"), names.get_or_intern_static("value"));
+    let (key, value) = (
+        names.get_or_intern_static("key"),
+        names.get_or_intern_static("value"),
+    );
     let mut found: Vec<(Id, Atom, Id)> = Vec::new();
     for w in &s.member_writes {
         if let (Some(k), Node::Member(o, p)) = (w.key, s.node(w.object))
@@ -1188,21 +1288,34 @@ fn old_classes(s: &mut Script, names: &Names) {
         if w.key == Some(prototype)
             && let (Node::Ref(sym), Node::Object(l)) = (s.node(w.object), s.node(w.write.value))
         {
-            found.extend(s.entries(l).iter().filter(|p| p.kind == PropKind::Value).map(|p| (sym, p.key, p.value)));
+            found.extend(
+                s.entries(l)
+                    .iter()
+                    .filter(|p| p.kind == PropKind::Value)
+                    .map(|p| (sym, p.key, p.value)),
+            );
         }
     }
     for site in &s.sites {
-        let Node::Call(_, args) = s.node(site.node) else { continue };
+        let Node::Call(_, args) = s.node(site.node) else {
+            continue;
+        };
         let args = s.list(args);
         if !(2..=4).contains(&args.len()) {
             continue;
         }
-        let Node::Ref(sym) = s.node(args[0]) else { continue };
-        let Node::Array(l) = s.node(args[1]) else { continue };
+        let Node::Ref(sym) = s.node(args[0]) else {
+            continue;
+        };
+        let Node::Array(l) = s.node(args[1]) else {
+            continue;
+        };
         for &e in s.list(l) {
             let Node::Object(l) = s.node(e) else { break };
             let get = |k| s.entries(l).iter().find(|p| p.key == k).map(|p| p.value);
-            let (Some(k), Some(v)) = (get(key), get(value)) else { continue };
+            let (Some(k), Some(v)) = (get(key), get(value)) else {
+                continue;
+            };
             if let Node::Str(k) = s.node(k) {
                 found.push((sym, k, v));
             }
@@ -1216,13 +1329,15 @@ fn old_classes(s: &mut Script, names: &Names) {
         }) else {
             continue;
         };
-        let c = match s.funcs[f as usize].owner {
-            Owner::Class(c) => c,
-            _ => {
-                s.classes.push(ir::Class { ctor: Some(f), ..Default::default() });
-                s.funcs[f as usize].owner = Owner::Class(s.classes.len() as Id - 1);
-                s.classes.len() as Id - 1
-            }
+        let c = if let Owner::Class(c) = s.funcs[f as usize].owner {
+            c
+        } else {
+            s.classes.push(ir::Class {
+                ctor: Some(f),
+                ..Default::default()
+            });
+            s.funcs[f as usize].owner = Owner::Class(index(s.classes.len()) - 1);
+            index(s.classes.len()) - 1
         };
         if let Node::Fn(m) = s.node(value) {
             // what the method wrote to `this` it wrote to this class
@@ -1235,6 +1350,11 @@ fn old_classes(s: &mut Script, names: &Names) {
             }
             s.funcs[m as usize].owner = Owner::Class(c);
         }
-        s.classes[c as usize].members.push(ClassMember { key, value, is_static: false, kind: PropKind::Value });
+        s.classes[c as usize].members.push(ClassMember {
+            key,
+            value,
+            is_static: false,
+            kind: PropKind::Value,
+        });
     }
 }

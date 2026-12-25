@@ -75,16 +75,28 @@ pub struct Task<'a> {
 /// Finds the routes in a page's scripts.
 #[must_use]
 pub fn resolve(sources: &[Source]) -> Reading {
-    read(&Task { sources, imports: &[], plain: &[], first: &[], stop: Arc::default(), note: &|_, _| {} })
+    read(&Task {
+        sources,
+        imports: &[],
+        plain: &[],
+        first: &[],
+        stop: Arc::default(),
+        note: &|_, _| {},
+    })
 }
 
 /// Finds the paths scripts write out, without parsing them.
 #[must_use]
 pub fn scan(sources: &[Source]) -> Reading {
-    let mut r = Reading { broken: (0..sources.len()).collect(), ..Reading::default() };
+    let mut r = Reading {
+        broken: (0..sources.len()).collect(),
+        ..Reading::default()
+    };
     let mut seen = FxHashSet::default();
     for (i, s) in sources.iter().enumerate() {
-        let found = literal::scan(&s.text).into_iter().filter(|(p, _)| seen.insert(p.clone()));
+        let found = literal::scan(&s.text)
+            .into_iter()
+            .filter(|(p, _)| seen.insert(p.clone()));
         r.literals.extend(found.map(|(p, pos)| (p, i, pos)));
     }
     r
@@ -104,9 +116,12 @@ pub fn read(task: &Task) -> Reading {
         (task.note)(i, false);
         s
     };
-    let mut early: FxHashMap<usize, Option<ir::Script>> = task.first.iter().map(|&i| (i, one(i))).collect();
-    let read: Vec<Option<ir::Script>> =
-        (0..sources.len()).into_par_iter().map(|i| if early.contains_key(&i) { None } else { one(i) }).collect();
+    let mut early: FxHashMap<usize, Option<ir::Script>> =
+        task.first.iter().map(|&i| (i, one(i))).collect();
+    let read: Vec<Option<ir::Script>> = (0..sources.len())
+        .into_par_iter()
+        .map(|i| if early.contains_key(&i) { None } else { one(i) })
+        .collect();
     let mut broken = Vec::new();
     let mut place = Vec::new();
     let mut scripts = Vec::with_capacity(read.len());
@@ -122,7 +137,12 @@ pub fn read(task: &Task) -> Reading {
     let mut world = world::World::new(scripts, names, task.imports);
     world.stop = task.stop.clone();
     let (found, strings) = find::find(&world);
-    let place_of = |at: ir::At| (place[at.file as usize], world.script(at).pos[at.id as usize]);
+    let place_of = |at: ir::At| {
+        (
+            place[at.file as usize],
+            world.script(at).pos[at.id as usize],
+        )
+    };
     let paths = found.iter().map(|f| f.shape.path.as_str()).collect();
     let mut literals: Vec<_> = literal::find(&world, &strings, &paths)
         .into_iter()
@@ -153,5 +173,9 @@ pub fn read(task: &Task) -> Reading {
             }
         })
         .collect();
-    Reading { routes, literals, broken }
+    Reading {
+        routes,
+        literals,
+        broken,
+    }
 }

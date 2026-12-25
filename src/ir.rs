@@ -18,6 +18,18 @@ pub type Id = u32;
 /// No function: the top level of a script.
 pub const TOP: Id = u32::MAX;
 
+/// A position as an index.
+///
+/// # Panics
+///
+/// Past 4 GB of script, which no parse gets to: positions in a script are 32
+/// bits wide too.
+#[must_use]
+#[expect(clippy::expect_used, reason = "a wrong index would be a wrong route")]
+pub fn index(n: usize) -> Id {
+    Id::try_from(n).expect("a script is under 4 GB")
+}
+
 /// Something in one of the scripts.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct At {

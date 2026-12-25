@@ -73,7 +73,11 @@ pub struct Page {
 /// Reads an address a user gives: a URL, or a host, read over HTTPS.
 pub fn page_url(s: &str) -> Result<Url, String> {
     let s = s.trim();
-    let whole = if s.contains("://") { s.to_owned() } else { format!("https://{s}") };
+    let whole = if s.contains("://") {
+        s.to_owned()
+    } else {
+        format!("https://{s}")
+    };
     match Url::parse(&whole) {
         Ok(u) if site::is_web(&u) => Ok(u),
         _ => Err(format!("not an http(s) URL: {:?}", redact(s))),
@@ -82,7 +86,9 @@ pub fn page_url(s: &str) -> Result<Url, String> {
 
 /// Takes a user name and password out of an address that may not parse.
 fn redact(s: &str) -> String {
-    let Some((scheme, rest)) = s.split_once("://") else { return s.to_owned() };
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return s.to_owned();
+    };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let host = rest[..end].rfind('@').map_or(0, |i| i + 1);
     format!("{scheme}://{}", &rest[host..])
@@ -91,9 +97,19 @@ fn redact(s: &str) -> String {
 /// Fetches a page and its scripts.
 pub fn page(client: &Client, options: &Options, at: &str) -> Result<Page, String> {
     let given = page_url(at)?;
-    let mut rules =
-        Rules { private: private_host(&given), page: given.clone(), given: given.clone(), scope: options.scope };
-    let (asked, got) = client.get(&rules, &given, options.max_script, options.max_requests, true);
+    let mut rules = Rules {
+        private: private_host(&given),
+        page: given.clone(),
+        given: given.clone(),
+        scope: options.scope,
+    };
+    let (asked, got) = client.get(
+        &rules,
+        &given,
+        options.max_script,
+        options.max_requests,
+        true,
+    );
     let got = got.map_err(|e| format!("{}: {e}", shown(&given)))?;
     rules.page = got.at.clone();
     rules.private = got.private;
@@ -113,7 +129,10 @@ pub fn page(client: &Client, options: &Options, at: &str) -> Result<Page, String
         requests: options.max_requests.saturating_sub(asked),
         room: options.max_bytes.saturating_sub(got.text.len()),
         rules,
-        queue: Queue { most: 2 * options.max_requests.max(1), ..Queue::default() },
+        queue: Queue {
+            most: 2 * options.max_requests.max(1),
+            ..Queue::default()
+        },
         ids: Vec::new(),
         known: HashSet::new(),
         have: HashSet::new(),
@@ -123,7 +142,11 @@ pub fn page(client: &Client, options: &Options, at: &str) -> Result<Page, String
         elsewhere: false,
     };
     if got.truncated {
-        g.lack(format!("{}: read only the first {} bytes", shown(&given), options.max_script));
+        g.lack(format!(
+            "{}: read only the first {} bytes",
+            shown(&given),
+            options.max_script
+        ));
     }
     for m in &doc.maps {
         g.import_map(m, &base);
@@ -139,10 +162,16 @@ pub fn page(client: &Client, options: &Options, at: &str) -> Result<Page, String
     let page = shown(&got.at);
     for (i, text) in inline.into_iter().enumerate() {
         g.read(&text, &base);
-        g.out.scripts.push(Source { url: format!("{page}#inline-{i}"), text });
+        g.out.scripts.push(Source {
+            url: format!("{page}#inline-{i}"),
+            text,
+        });
     }
     if let Some(text) = doc.forms_script(&base, &got.at) {
-        g.out.scripts.push(Source { url: format!("{page}#forms"), text });
+        g.out.scripts.push(Source {
+            url: format!("{page}#forms"),
+            text,
+        });
     }
     // whatever an import map names is what the page may load
     let named: Vec<String> = g.out.imports.iter().map(|(_, to)| to.clone()).collect();
@@ -215,8 +244,12 @@ impl Gather<'_> {
     }
 
     fn import_map(&mut self, text: &str, base: &Url) {
-        let Ok(map) = serde_json::from_str::<serde_json::Value>(text) else { return };
-        let Some(imports) = map.get("imports").and_then(|i| i.as_object()) else { return };
+        let Ok(map) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        let Some(imports) = map.get("imports").and_then(|i| i.as_object()) else {
+            return;
+        };
         for (name, to) in imports.iter().take(10_000) {
             if let Some(to) = to.as_str().and_then(|t| base.join(t).ok())
                 && !name.ends_with('/')
@@ -229,9 +262,16 @@ impl Gather<'_> {
     /// Queues what a script loads. Every runtime meets every id once.
     fn read(&mut self, text: &str, from: &Url) {
         let l = Loads::read(text);
-        let mapped: HashSet<&String> =
-            l.imports.iter().filter(|s| self.out.imports.iter().any(|(n, _)| n == *s)).collect();
-        for name in l.files.iter().chain(l.imports.iter().filter(|s| s.starts_with(['.', '/']))) {
+        let mapped: HashSet<&String> = l
+            .imports
+            .iter()
+            .filter(|s| self.out.imports.iter().any(|(n, _)| n == *s))
+            .collect();
+        for name in l
+            .files
+            .iter()
+            .chain(l.imports.iter().filter(|s| s.starts_with(['.', '/'])))
+        {
             if !mapped.contains(name) {
                 self.push(from, name, false);
             }
@@ -245,7 +285,11 @@ impl Gather<'_> {
                 fresh.push(id.clone());
             }
         }
-        let mut names: Vec<String> = self.runtimes.iter().flat_map(|r| r.chunks(&fresh)).collect();
+        let mut names: Vec<String> = self
+            .runtimes
+            .iter()
+            .flat_map(|r| r.chunks(&fresh))
+            .collect();
         if l.is_runtime() && self.runtimes.len() < RUNTIMES {
             names.extend(l.listed());
             names.extend(l.chunks(&self.ids));
@@ -280,7 +324,12 @@ impl Gather<'_> {
             return;
         }
         q.seen.insert(first.as_str().to_owned());
-        q.jobs.push_back(Job { order: q.next, at, named, guess });
+        q.jobs.push_back(Job {
+            order: q.next,
+            at,
+            named,
+            guess,
+        });
         q.next += 1;
     }
 
@@ -299,8 +348,11 @@ impl Gather<'_> {
             let (mut asked, mut taken, mut guessing) = (0, 0, 0);
             let mut held: Vec<Job> = Vec::new();
             loop {
-                while asked - taken < AT_ONCE && self.requests > 0 && self.room > 0 && !self.late() {
-                    let Some(mut job) = self.queue.jobs.pop_front() else { break };
+                while asked - taken < AT_ONCE && self.requests > 0 && self.room > 0 && !self.late()
+                {
+                    let Some(mut job) = self.queue.jobs.pop_front() else {
+                        break;
+                    };
                     if job.guess.is_some() && self.queue.good.is_empty() && guessing > 0 {
                         // one guess at a time until one is right: then the
                         // rest go straight there
@@ -318,7 +370,12 @@ impl Gather<'_> {
                             self.queue.tried.remove(u.as_str());
                         }
                         let (order, named, guess) = (job.order, job.named, job.guess.clone());
-                        self.queue.jobs.push_front(Job { order, at: rest, named, guess });
+                        self.queue.jobs.push_front(Job {
+                            order,
+                            at: rest,
+                            named,
+                            guess,
+                        });
                     }
                     job.at = at;
                     let room = self.options.max_script.min(self.room);
@@ -328,7 +385,15 @@ impl Gather<'_> {
                     let (send, rules, n) = (send.clone(), self.rules.clone(), asked);
                     asked += 1;
                     scope.spawn(move || {
-                        let mut d = Done { n, job, got: None, failed: None, asked: 0, allowed, room };
+                        let mut d = Done {
+                            n,
+                            job,
+                            got: None,
+                            failed: None,
+                            asked: 0,
+                            allowed,
+                            room,
+                        };
                         for u in &d.job.at {
                             let (n, got) = client.get(&rules, u, room, allowed - d.asked, false);
                             d.asked += n;
@@ -353,7 +418,9 @@ impl Gather<'_> {
                     if let Some(d) = early.remove(&taken) {
                         break d;
                     }
-                    let d = answers.recv().expect("a sender is kept here");
+                    let Ok(d) = answers.recv() else {
+                        unreachable!("a sender is kept here")
+                    };
                     early.insert(d.n, d);
                 };
                 taken += 1;
@@ -368,7 +435,9 @@ impl Gather<'_> {
         });
         self.rest();
         self.found.sort_by(|a, b| a.0.cmp(&b.0));
-        self.out.scripts.extend(self.found.drain(..).map(|(_, s)| s));
+        self.out
+            .scripts
+            .extend(self.found.drain(..).map(|(_, s)| s));
     }
 
     fn settle(&mut self, d: Done) {
@@ -388,11 +457,25 @@ impl Gather<'_> {
             return; // two names of one script
         }
         if got.truncated {
-            self.lack(format!("{}: read only the first {} bytes", shown(&at), got.text.len()));
+            self.lack(format!(
+                "{}: read only the first {} bytes",
+                shown(&at),
+                got.text.len()
+            ));
         }
         self.read(&got.text, &got.at);
-        let order = if d.job.named { (false, d.job.order, String::new()) } else { (true, 0, url.clone()) };
-        self.found.push((order, Source { url, text: String::from(&*got.text) }));
+        let order = if d.job.named {
+            (false, d.job.order, String::new())
+        } else {
+            (true, 0, url.clone())
+        };
+        self.found.push((
+            order,
+            Source {
+                url,
+                text: String::from(&*got.text),
+            },
+        ));
     }
 
     /// Says what the limits left out.
@@ -401,7 +484,9 @@ impl Gather<'_> {
         if self.outside > 0 {
             let wider = if self.elsewhere { "all" } else { "site" };
             let what = count(self.outside, "script");
-            self.out.notes.push(format!("{page}: {what} outside -scope not fetched; -scope {wider} reads more"));
+            self.out.notes.push(format!(
+                "{page}: {what} outside -scope not fetched; -scope {wider} reads more"
+            ));
         }
         let left = self.queue.jobs.len();
         if left > 0 {
@@ -410,13 +495,21 @@ impl Gather<'_> {
             } else if self.room == 0 {
                 format!("the limit of {} bytes for a page", self.options.max_bytes)
             } else {
-                format!("the limit of {} requests for a page (-max-requests)", self.options.max_requests)
+                format!(
+                    "the limit of {} requests for a page (-max-requests)",
+                    self.options.max_requests
+                )
             };
-            self.lack(format!("{page}: {} not fetched: {why} was reached", count(left, "script")));
+            self.lack(format!(
+                "{page}: {} not fetched: {why} was reached",
+                count(left, "script")
+            ));
         }
         if self.queue.dropped > 0 {
             let (n, most) = (count(self.queue.dropped, "script name"), self.queue.most);
-            self.lack(format!("{page}: {n} not followed: more than {most} were queued"));
+            self.lack(format!(
+                "{page}: {n} not followed: more than {most} were queued"
+            ));
         }
     }
 }
@@ -425,7 +518,11 @@ impl Queue {
     /// The addresses of a job not asked for yet, those in directories that
     /// were right before first.
     fn untried(&mut self, job: &Job) -> Vec<Url> {
-        let good = |u: &Url| job.guess.as_ref().is_some_and(|n| self.good.contains(&directory(u, n)));
+        let good = |u: &Url| {
+            job.guess
+                .as_ref()
+                .is_some_and(|n| self.good.contains(&directory(u, n)))
+        };
         let (mut first, rest): (Vec<Url>, Vec<Url>) = job.at.iter().cloned().partition(good);
         first.extend(rest);
         first.retain(|u| self.tried.insert(u.as_str().to_owned()));
@@ -471,7 +568,11 @@ fn candidates(from: &Url, name: &str) -> Vec<Url> {
 /// So many things, singular or plural.
 #[must_use]
 pub fn count(n: usize, thing: &str) -> String {
-    if n == 1 { format!("1 {thing}") } else { format!("{n} {thing}s") }
+    if n == 1 {
+        format!("1 {thing}")
+    } else {
+        format!("{n} {thing}s")
+    }
 }
 
 #[cfg(test)]
@@ -485,15 +586,34 @@ mod tests {
     #[test]
     fn a_name_leads_to_every_directory_above() {
         let from = url("https://a.test/x/y/main.js?v=1");
-        let got: Vec<String> = candidates(&from, "js/1.js").into_iter().map(Into::into).collect();
-        assert_eq!(got, ["https://a.test/x/y/js/1.js", "https://a.test/x/js/1.js", "https://a.test/js/1.js"]);
-        assert_eq!(candidates(&from, "./1.js#a"), [url("https://a.test/x/y/1.js")]);
-        assert_eq!(candidates(&from, "//b.test/1.js"), [url("https://b.test/1.js")]);
+        let got: Vec<String> = candidates(&from, "js/1.js")
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "https://a.test/x/y/js/1.js",
+                "https://a.test/x/js/1.js",
+                "https://a.test/js/1.js"
+            ]
+        );
+        assert_eq!(
+            candidates(&from, "./1.js#a"),
+            [url("https://a.test/x/y/1.js")]
+        );
+        assert_eq!(
+            candidates(&from, "//b.test/1.js"),
+            [url("https://b.test/1.js")]
+        );
     }
 
     #[test]
     fn passwords_are_not_shown() {
-        assert_eq!(page_url("ftp://u:p@a.test/x").unwrap_err(), r#"not an http(s) URL: "ftp://a.test/x""#);
+        assert_eq!(
+            page_url("ftp://u:p@a.test/x").unwrap_err(),
+            r#"not an http(s) URL: "ftp://a.test/x""#
+        );
         assert_eq!(page_url("a.test").unwrap().as_str(), "https://a.test/");
     }
 }

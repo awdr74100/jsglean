@@ -24,7 +24,9 @@ pub fn path(s: &str) -> Option<String> {
             out.push_str("{x}");
         } else if !seg.is_empty()
             && !matches!(seg, "." | "..")
-            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'~' | b'-'))
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'~' | b'-'))
         {
             out.push_str(seg);
         } else {
@@ -37,9 +39,15 @@ pub fn path(s: &str) -> Option<String> {
     if s.ends_with('/') {
         out.push('/');
     }
-    let system = ["proc", "etc", "usr", "dev", "sys", "bin", "sbin", "lib", "lib64", "opt", "root"];
+    let system = [
+        "proc", "etc", "usr", "dev", "sys", "bin", "sbin", "lib", "lib64", "opt", "root",
+    ];
     let first = out[1..].split('/').next().unwrap_or_default();
-    let word = out.replace("{x}", "").as_bytes().windows(2).any(|w| w.iter().all(u8::is_ascii_alphabetic));
+    let word = out
+        .replace("{x}", "")
+        .as_bytes()
+        .windows(2)
+        .any(|w| w.iter().all(u8::is_ascii_alphabetic));
     (word && !system.contains(&first) && !shape::is_static(&out)).then_some(out)
 }
 
@@ -56,14 +64,15 @@ pub fn find(w: &World, used: &FxHashSet<Atom>, routes: &FxHashSet<&str>) -> Vec<
             }
         }
         for (id, n) in s.nodes.iter().enumerate() {
-            let id = id as Id;
+            let id = index(id);
             let text = match n {
                 Node::Str(a) if !inner.contains(&id) => {
                     let text = w.str(*a);
                     if used.contains(a)
-                        && !routes
-                            .iter()
-                            .any(|r| r.strip_prefix(text.trim_end_matches('/')).is_some_and(|r| r.starts_with("/{x}")))
+                        && !routes.iter().any(|r| {
+                            r.strip_prefix(text.trim_end_matches('/'))
+                                .is_some_and(|r| r.starts_with("/{x}"))
+                        })
                     {
                         continue;
                     }
@@ -75,7 +84,11 @@ pub fn find(w: &World, used: &FxHashSet<Atom>, routes: &FxHashSet<&str>) -> Vec<
                         continue;
                     }
                     let known = |&&p: &&Id| matches!(s.node(p), Node::Str(a) if a != w.k.empty);
-                    if parts.iter().filter(known).all(|&p| matches!(s.node(p), Node::Str(a) if used.contains(&a))) {
+                    if parts
+                        .iter()
+                        .filter(known)
+                        .all(|&p| matches!(s.node(p), Node::Str(a) if used.contains(&a)))
+                    {
                         continue;
                     }
                     let mut t = String::new();
@@ -93,7 +106,13 @@ pub fn find(w: &World, used: &FxHashSet<Atom>, routes: &FxHashSet<&str>) -> Vec<
                 && !routes.contains(p.as_str())
                 && seen.insert(p.clone())
             {
-                out.push((p, At { file: file as u32, id }));
+                out.push((
+                    p,
+                    At {
+                        file: index(file),
+                        id,
+                    },
+                ));
             }
         }
     }
@@ -107,16 +126,20 @@ pub fn scan(src: &str) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
     for i in memchr::memchr_iter(b'/', b) {
-        let Some(&q) = i.checked_sub(1).and_then(|i| b.get(i)) else { continue };
+        let Some(&q) = i.checked_sub(1).and_then(|i| b.get(i)) else {
+            continue;
+        };
         if !matches!(q, b'"' | b'\'' | b'`') {
             continue;
         }
         let end = (i + 202).min(b.len());
-        let Some(n) = memchr::memchr(q, &b[i..end]) else { continue };
+        let Some(n) = memchr::memchr(q, &b[i..end]) else {
+            continue;
+        };
         if let Some(p) = src.get(i..i + n).and_then(path)
             && seen.insert(p.clone())
         {
-            out.push((p, i as u32));
+            out.push((p, index(i)));
         }
     }
     out

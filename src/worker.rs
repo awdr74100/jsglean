@@ -69,7 +69,11 @@ pub struct Limits {
 }
 
 /// Reads the scripts of a page in a child process, and says what went wrong.
-pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits) -> (Reading, Vec<String>) {
+pub fn resolve(
+    sources: &[Source],
+    imports: &[(String, String)],
+    limits: &Limits,
+) -> (Reading, Vec<String>) {
     let mut lacks = Vec::new();
     let mut plain: BTreeSet<usize> = BTreeSet::new();
     let mut first: Vec<usize> = Vec::new();
@@ -79,7 +83,10 @@ pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits
             break;
         }
         let job = Job {
-            scripts: sources.iter().map(|s| (s.url.clone(), s.text.len())).collect(),
+            scripts: sources
+                .iter()
+                .map(|s| (s.url.clone(), s.text.len()))
+                .collect(),
             imports: imports.to_vec(),
             plain: plain.iter().copied().collect(),
             first: first.clone(),
@@ -88,7 +95,10 @@ pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits
         match child(&job, sources, limits) {
             Ok((r, whole)) => {
                 if !whole {
-                    lacks.push("the time limit (-max-time) was reached before every call was followed".into());
+                    lacks.push(
+                        "the time limit (-max-time) was reached before every call was followed"
+                            .into(),
+                    );
                 }
                 return (r, lacks);
             }
@@ -99,7 +109,10 @@ pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits
             Err(Failure::Late) => break,
             Err(Failure::Slow(at)) => {
                 for i in at {
-                    lacks.push(format!("{}: took too long to parse; read only for the paths it writes out", name(i)));
+                    lacks.push(format!(
+                        "{}: took too long to parse; read only for the paths it writes out",
+                        name(i)
+                    ));
                     plain.insert(i);
                 }
             }
@@ -109,7 +122,10 @@ pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits
                     return (scan(sources), lacks);
                 }
                 [i] => {
-                    lacks.push(format!("{}: could not be parsed; read only for the paths it writes out", name(i)));
+                    lacks.push(format!(
+                        "{}: could not be parsed; read only for the paths it writes out",
+                        name(i)
+                    ));
                     plain.insert(i);
                     first.retain(|&j| j != i);
                 }
@@ -118,7 +134,8 @@ pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits
             },
             Err(Failure::Full) => {
                 // the largest are left out until half of what was read is left
-                let mut left: Vec<usize> = (0..sources.len()).filter(|i| !plain.contains(i)).collect();
+                let mut left: Vec<usize> =
+                    (0..sources.len()).filter(|i| !plain.contains(i)).collect();
                 left.sort_by_key(|&i| std::cmp::Reverse(sources[i].text.len()));
                 let mut size: usize = left.iter().map(|&i| sources[i].text.len()).sum();
                 let half = size / 2;
@@ -139,7 +156,9 @@ pub fn resolve(sources: &[Source], imports: &[(String, String)], limits: &Limits
         }
     }
     if limits.soft.is_some_and(|t| Instant::now() >= t) {
-        lacks.push("the time limit (-max-time) was reached: only paths written out were read".into());
+        lacks.push(
+            "the time limit (-max-time) was reached: only paths written out were read".into(),
+        );
     } else {
         lacks.push("reading failed too often: only paths written out were read".into());
     }
@@ -177,13 +196,16 @@ fn child(job: &Job, sources: &[Source], limits: &Limits) -> Result<(Reading, boo
             .spawn()
             .map_err(Failure::Start)?,
     );
-    let mut stdin = child.0.stdin.take().expect("it is piped");
-    let stdout = child.0.stdout.take().expect("it is piped");
+    let (Some(mut stdin), Some(stdout)) = (child.0.stdin.take(), child.0.stdout.take()) else {
+        unreachable!("both are piped")
+    };
     thread::scope(|scope| {
         let (send, words) = mpsc::channel();
         scope.spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let Ok(word) = serde_json::from_str::<Word>(&line) else { break };
+                let Ok(word) = serde_json::from_str::<Word>(&line) else {
+                    break;
+                };
                 if send.send(word).is_err() {
                     break;
                 }
@@ -207,8 +229,14 @@ fn child(job: &Job, sources: &[Source], limits: &Limits) -> Result<(Reading, boo
         let mut open: Vec<(usize, Instant)> = Vec::new();
         let result = loop {
             let now = Instant::now();
-            if feeding.as_ref().is_some_and(thread::ScopedJoinHandle::is_finished) {
-                stdin = feeding.take().and_then(|f| f.join().ok()).and_then(Result::ok);
+            if feeding
+                .as_ref()
+                .is_some_and(thread::ScopedJoinHandle::is_finished)
+            {
+                stdin = feeding
+                    .take()
+                    .and_then(|f| f.join().ok())
+                    .and_then(Result::ok);
             }
             if limits.hard.is_some_and(|t| now >= t) {
                 break Err(Failure::Late);
@@ -220,7 +248,11 @@ fn child(job: &Job, sources: &[Source], limits: &Limits) -> Result<(Reading, boo
                 asked = true;
                 let _ = to.write_all(b"s").and_then(|()| to.flush());
             }
-            let slow: Vec<usize> = open.iter().filter(|(_, t)| now - *t > PARSE).map(|(i, _)| *i).collect();
+            let slow: Vec<usize> = open
+                .iter()
+                .filter(|(_, t)| now - *t > PARSE)
+                .map(|(i, _)| *i)
+                .collect();
             if !slow.is_empty() {
                 break Err(Failure::Slow(slow));
             }
@@ -247,7 +279,8 @@ fn child(job: &Job, sources: &[Source], limits: &Limits) -> Result<(Reading, boo
 }
 
 /// Runs as a worker: reads a job, answers it, and gives the exit status.
-pub fn run() -> i32 {
+#[must_use]
+pub fn run() -> u8 {
     match serve() {
         Ok(()) => 0,
         Err(_) => 1,
@@ -278,9 +311,14 @@ fn serve() -> io::Result<()> {
     });
     let out = Mutex::new(io::stdout());
     let say = |word: &Word| {
-        let mut line = serde_json::to_vec(word).expect("a word is JSON");
+        // a word that is no JSON is one the parent never hears: end
+        let Ok(mut line) = serde_json::to_vec(word) else {
+            std::process::exit(1)
+        };
         line.push(b'\n');
-        let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if out.write_all(&line).and_then(|()| out.flush()).is_err() {
             std::process::exit(1);
         }
@@ -292,14 +330,23 @@ fn serve() -> io::Result<()> {
                 if memory_stats::memory_stats().is_some_and(|m| m.physical_mem > most) {
                     // written past the lock's holder, which may be the one
                     // that is filling the memory
-                    let _ = io::stdout().write_all(b"\"Full\"\n").and_then(|()| io::stdout().flush());
+                    let _ = io::stdout()
+                        .write_all(b"\"Full\"\n")
+                        .and_then(|()| io::stdout().flush());
                     std::process::exit(FULL);
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "no event tells that memory has grown: it is sampled"
+                )]
                 thread::sleep(Duration::from_millis(10));
             }
         });
     }
-    let pool = rayon::ThreadPoolBuilder::new().stack_size(STACK).build().map_err(io::Error::other)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .stack_size(STACK)
+        .build()
+        .map_err(io::Error::other)?;
     let task = Task {
         sources: &sources,
         imports: &job.imports,

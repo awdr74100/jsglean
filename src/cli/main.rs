@@ -51,20 +51,28 @@ fn signals() -> Arc<AtomicUsize> {
         // the first ends the run with what was found, a second at once
         let _ = signal_hook::flag::register_conditional_shutdown(sig, 128 + sig, again.clone());
         let _ = signal_hook::flag::register(sig, again.clone());
-        let _ = signal_hook::flag::register_usize(sig, got.clone(), sig as usize);
+        let _ = signal_hook::flag::register_usize(sig, got.clone(), sig.unsigned_abs() as usize);
     }
     got
 }
 
 fn main() -> ExitCode {
-    let given: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let given: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if given.first().is_some_and(|a| a == worker::ARGUMENT) {
         // a terminal's interrupt reaches the worker too; its parent ends it
         let _signals = signals();
-        return ExitCode::from(worker::run() as u8);
+        return ExitCode::from(worker::run());
     }
     let ask = args::parse(given).and_then(|a| match a {
-        Ask::Run(a) if a.pages.is_empty() && a.files.is_empty() && a.list.is_none() && io::stdin().is_terminal() => {
+        Ask::Run(a)
+            if a.pages.is_empty()
+                && a.files.is_empty()
+                && a.list.is_none()
+                && io::stdin().is_terminal() =>
+        {
             Err("no input: give -u, -l or -f, or pipe pages in".into())
         }
         a => Ok(a),
@@ -89,7 +97,10 @@ fn main() -> ExitCode {
     };
     // threads still waiting for a site or for input are not waited for
     let sig = got.load(Ordering::Relaxed);
-    std::process::exit(if sig > 0 { 128 + sig as i32 } else { i32::from(code) })
+    std::process::exit(match i32::try_from(sig) {
+        Ok(sig) if sig > 0 => 128 + sig,
+        _ => i32::from(code),
+    })
 }
 
 fn say(text: &str) -> ExitCode {
@@ -119,23 +130,59 @@ struct Run {
 impl Run {
     /// A share of the time given has passed at this moment.
     fn at(&self, share: f64) -> Option<Instant> {
-        self.args.max_time.and_then(|d| self.start.checked_add(d.mul_f64(share)))
+        self.args
+            .max_time
+            .and_then(|d| self.start.checked_add(d.mul_f64(share)))
     }
 
-    fn read(&self, sources: &[Source], imports: &[(String, String)], base: Option<&Url>, page: &str) -> Outcome {
-        let _one = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let limits = Limits { memory: self.args.max_memory, soft: self.at(0.85), hard: self.at(0.97) };
+    fn read(
+        &self,
+        sources: &[Source],
+        imports: &[(String, String)],
+        base: Option<&Url>,
+        page: &str,
+    ) -> Outcome {
+        let _one = self
+            .reading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limits = Limits {
+            memory: self.args.max_memory,
+            soft: self.at(0.85),
+            hard: self.at(0.97),
+        };
         let (reading, lacks) = worker::resolve(sources, imports, &limits);
-        let records = records(reading, sources, base, page, self.args.built, self.args.context);
-        Outcome { records, lacks, notes: Vec::new() }
+        let records = records(
+            reading,
+            sources,
+            base,
+            page,
+            self.args.built,
+            self.args.context,
+        );
+        Outcome {
+            records,
+            lacks,
+            notes: Vec::new(),
+        }
     }
 
     fn page(&self, client: &Client, options: &Options, at: &str) -> Outcome {
         let page = match fetch::page(client, options, at) {
             Ok(p) => p,
-            Err(e) => return Outcome { lacks: vec![e], ..Outcome::default() },
+            Err(e) => {
+                return Outcome {
+                    lacks: vec![e],
+                    ..Outcome::default()
+                };
+            }
         };
-        let mut out = self.read(&page.scripts, &page.imports, Some(&base_of(&page.base)), &shown(&page.url));
+        let mut out = self.read(
+            &page.scripts,
+            &page.imports,
+            Some(&base_of(&page.base)),
+            &shown(&page.url),
+        );
         for l in &mut out.lacks {
             if !l.contains("://") {
                 *l = format!("{}: {l}", shown(&page.url));
@@ -154,7 +201,9 @@ fn base_of(u: &Url) -> Url {
 /// Reads all there is; says whether that was everything.
 fn run(args: Args, got: &AtomicUsize) -> io::Result<bool> {
     let named = |e: io::Error| match &args.out {
-        Some(o) if e.kind() != io::ErrorKind::BrokenPipe => io::Error::other(format!("-o {}: {e}", o.display())),
+        Some(o) if e.kind() != io::ErrorKind::BrokenPipe => {
+            io::Error::other(format!("-o {}: {e}", o.display()))
+        }
         _ => e,
     };
     let mut out = Printer::new(args.out.as_deref()).map_err(named)?;
@@ -166,8 +215,16 @@ fn run(args: Args, got: &AtomicUsize) -> io::Result<bool> {
             let _ = writeln!(io::stderr(), "jsglean: {}", printable(s));
         }
     };
-    let run = Arc::new(Run { args, start: Instant::now(), reading: Mutex::new(()) });
-    let outcomes = if run.args.files.is_empty() { pages(&run)? } else { files(&run) };
+    let run = Arc::new(Run {
+        args,
+        start: Instant::now(),
+        reading: Mutex::new(()),
+    });
+    let outcomes = if run.args.files.is_empty() {
+        pages(&run)?
+    } else {
+        files(&run)
+    };
     let mut lacks = Vec::new();
     'all: while let Some(next) = wait(&outcomes, got) {
         let Some(o) = wait(&next, got) else {
@@ -230,7 +287,8 @@ fn pages(run: &Arc<Run>) -> io::Result<Outcomes> {
         insecure: a.insecure,
         user_agent: a.user_agent.clone(),
     };
-    let client = Client::new(options.clone()).map_err(|e| io::Error::other(format!("-proxy: {e}")))?;
+    let client =
+        Client::new(options.clone()).map_err(|e| io::Error::other(format!("-proxy: {e}")))?;
     let client = Arc::new(client);
     // what waits here and the one being printed are the pages at once
     let (send, outcomes) = mpsc::sync_channel(a.workers.saturating_sub(2));
@@ -247,7 +305,8 @@ fn pages(run: &Arc<Run>) -> io::Result<Outcomes> {
             if send.send(outcome).is_err() {
                 return false;
             }
-            let (run, client, options, at) = (run.clone(), client.clone(), options.clone(), at.to_owned());
+            let (run, client, options, at) =
+                (run.clone(), client.clone(), options.clone(), at.to_owned());
             thread::spawn(move || {
                 let _ = done.send(run.page(&client, &options, &at));
             });
@@ -260,7 +319,10 @@ fn pages(run: &Arc<Run>) -> io::Result<Outcomes> {
         let (name, from): (&str, io::Result<Box<dyn BufRead>>) = match list {
             None if !run.args.pages.is_empty() => return,
             None | Some("-") => ("standard input", Ok(Box::new(io::stdin().lock()))),
-            Some(f) => (f, fs::File::open(f).map(|f| Box::new(io::BufReader::new(f)) as _)),
+            Some(f) => (
+                f,
+                fs::File::open(f).map(|f| Box::new(io::BufReader::new(f)) as _),
+            ),
         };
         let failed = match from {
             Err(e) => Some(e),
@@ -268,7 +330,12 @@ fn pages(run: &Arc<Run>) -> io::Result<Outcomes> {
                 let mut failed = None;
                 for (i, line) in from.lines().enumerate() {
                     match line {
-                        Ok(l) if read(if i == 0 { l.trim_start_matches('\u{feff}') } else { &l }) => {}
+                        Ok(l)
+                            if read(if i == 0 {
+                                l.trim_start_matches('\u{feff}')
+                            } else {
+                                &l
+                            }) => {}
                         Ok(_) => return,
                         Err(e) => {
                             failed = Some(e);
@@ -281,7 +348,10 @@ fn pages(run: &Arc<Run>) -> io::Result<Outcomes> {
         };
         if let Some(e) = failed {
             let (done, outcome) = mpsc::sync_channel(1);
-            let _ = done.send(Outcome { lacks: vec![format!("{name}: {e}")], ..Outcome::default() });
+            let _ = done.send(Outcome {
+                lacks: vec![format!("{name}: {e}")],
+                ..Outcome::default()
+            });
             let _ = send.send(outcome);
         }
     });
@@ -309,7 +379,9 @@ fn files(run: &Arc<Run>) -> Outcomes {
             let root = PathBuf::from(f);
             walk(&root, true, &mut paths, &mut o.lacks);
             if paths.len() == before && root.is_dir() {
-                o.lacks.push(format!("{f}: no .js, .mjs or .cjs files: -f reads a build's output, not its source"));
+                o.lacks.push(format!(
+                    "{f}: no .js, .mjs or .cjs files: -f reads a build's output, not its source"
+                ));
             }
         }
         let mut seen = HashSet::new();
@@ -358,7 +430,11 @@ fn files(run: &Arc<Run>) -> Outcomes {
 fn walk(p: &Path, root: bool, out: &mut Vec<PathBuf>, lacks: &mut Vec<String>) {
     let mut todo = vec![(p.to_owned(), root)];
     while let Some((p, root)) = todo.pop() {
-        let meta = if root { fs::metadata(&p) } else { fs::symlink_metadata(&p) };
+        let meta = if root {
+            fs::metadata(&p)
+        } else {
+            fs::symlink_metadata(&p)
+        };
         let is_dir = match &meta {
             Ok(m) => m.is_dir(),
             Err(e) => {
@@ -367,14 +443,24 @@ fn walk(p: &Path, root: bool, out: &mut Vec<PathBuf>, lacks: &mut Vec<String>) {
             }
         };
         if !is_dir {
-            let script = p.extension().is_some_and(|e| ["js", "mjs", "cjs"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+            let script = p.extension().is_some_and(|e| {
+                ["js", "mjs", "cjs"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
+            });
             // a script may be a link to one, but not to a directory
             if root || script && p.is_file() {
                 out.push(p);
             }
             continue;
         }
-        if !root && p.file_name().is_some_and(|n| [".git", ".hg", ".svn", "node_modules"].iter().any(|s| n == *s)) {
+        if !root
+            && p.file_name().is_some_and(|n| {
+                [".git", ".hg", ".svn", "node_modules"]
+                    .iter()
+                    .any(|s| n == *s)
+            })
+        {
             continue;
         }
         match fs::read_dir(&p) {
@@ -404,9 +490,14 @@ fn read_file(p: &Path, lacks: &mut Vec<String>) -> io::Result<Source> {
         b.truncate(SCRIPT);
         lacks.push(format!(
             "{}: read only the first {SCRIPT} bytes",
-            if stdin { "standard input".into() } else { p.display().to_string() }
+            if stdin {
+                "standard input".into()
+            } else {
+                p.display().to_string()
+            }
         ));
     }
-    let text = String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let text =
+        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok(Source { url, text })
 }

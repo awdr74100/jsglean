@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io::Read as _,
     net::{SocketAddr, ToSocketAddrs as _},
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -16,7 +16,9 @@ use ureq::{
     tls::TlsConfig,
     unversioned::{
         resolver::{ResolvedSocketAddrs, Resolver},
-        transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport},
+        transport::{
+            Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+        },
     },
 };
 use url::Url;
@@ -67,7 +69,12 @@ struct Pins {
 impl Pins {
     fn find(&self, host: &str, port: u16, within: Duration) -> std::io::Result<Arc<[SocketAddr]>> {
         let key = (host.trim_matches(['[', ']']).to_ascii_lowercase(), port);
-        if let Some(a) = self.known.lock().expect("no holder panics").get(&key) {
+        if let Some(a) = self
+            .known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
             return Ok(a.clone());
         }
         // the system's resolver has no time limit of its own
@@ -76,11 +83,20 @@ impl Pins {
         thread::spawn(move || {
             let _ = send.send(name.to_socket_addrs().map(Iterator::collect::<Vec<_>>));
         });
-        let found = wait
-            .recv_timeout(within)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "looking up the host took too long"))??;
+        let found = wait.recv_timeout(within).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "looking up the host took too long",
+            )
+        })??;
         // two that asked at once agree on the first answer
-        Ok(self.known.lock().expect("no holder panics").entry(key).or_insert_with(|| found.into()).clone())
+        Ok(self
+            .known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| found.into())
+            .clone())
     }
 }
 
@@ -93,19 +109,33 @@ struct Pinned {
 }
 
 impl Resolver for Pinned {
-    fn resolve(&self, uri: &Uri, _: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
             Some("https") => 443,
             Some(s) if s.starts_with("socks") => 1080,
             _ => 80,
         });
-        let within = if timeout.after.is_not_happening() { Duration::from_secs(60) } else { *timeout.after };
+        let within = if timeout.after.is_not_happening() {
+            Duration::from_secs(60)
+        } else {
+            *timeout.after
+        };
         let found = self.pins.find(host, port, within)?;
         // the user named the proxy: it may be on this machine
-        let proxy = self.proxy.as_ref().is_some_and(|(h, p)| h.eq_ignore_ascii_case(host) && *p == port);
+        let proxy = self
+            .proxy
+            .as_ref()
+            .is_some_and(|(h, p)| h.eq_ignore_ascii_case(host) && *p == port);
         let mut out = self.empty();
-        let allowed = found.iter().filter(|a| proxy || !self.guarded || !is_private(a.ip()));
+        let allowed = found
+            .iter()
+            .filter(|a| proxy || !self.guarded || !is_private(a.ip()));
         allowed.take(16).for_each(|a| out.push(*a));
         if out.is_empty() {
             return Err(if found.is_empty() {
@@ -127,11 +157,28 @@ struct ToProxy {
 }
 
 impl Resolver for ToProxy {
-    fn resolve(&self, _: &Uri, _: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let within = if timeout.after.is_not_happening() { Duration::from_secs(60) } else { *timeout.after };
+    fn resolve(
+        &self,
+        _: &Uri,
+        _: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let within = if timeout.after.is_not_happening() {
+            Duration::from_secs(60)
+        } else {
+            *timeout.after
+        };
         let mut out = self.empty();
-        self.pins.find(&self.host, self.port, within)?.iter().take(16).for_each(|a| out.push(*a));
-        if out.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(out) }
+        self.pins
+            .find(&self.host, self.port, within)?
+            .iter()
+            .take(16)
+            .for_each(|a| out.push(*a));
+        if out.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(out)
+        }
     }
 }
 
@@ -150,9 +197,19 @@ struct WholeTransport<T> {
 impl<T: Transport> Connector<T> for Whole {
     type Out = WholeTransport<T>;
 
-    fn connect(&self, to: &ConnectionDetails, on: Option<T>) -> Result<Option<Self::Out>, ureq::Error> {
-        let host = to.uri.authority().map(ToString::to_string).unwrap_or_default();
-        Ok(on.map(|inner| WholeTransport { inner, origin: format!("http://{host}") }))
+    fn connect(
+        &self,
+        to: &ConnectionDetails,
+        on: Option<T>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let host = to
+            .uri
+            .authority()
+            .map_or_else(String::new, ToString::to_string);
+        Ok(on.map(|inner| WholeTransport {
+            inner,
+            origin: format!("http://{host}"),
+        }))
     }
 }
 
@@ -168,7 +225,9 @@ impl<T: Transport> Transport for WholeTransport<T> {
         if out[..amount].starts_with(b"GET /") {
             size += self.origin.len();
             if size > out.len() {
-                return Err(ureq::Error::Other("the request's headers are too large".into()));
+                return Err(ureq::Error::Other(
+                    "the request's headers are too large".into(),
+                ));
             }
             out.copy_within(VERB.len()..amount, VERB.len() + self.origin.len());
             out[VERB.len()..VERB.len() + self.origin.len()].copy_from_slice(self.origin.as_bytes());
@@ -205,10 +264,14 @@ impl Pace {
         if apart.is_zero() {
             return true;
         }
-        let host = format!("{}:{}", u.host_str().unwrap_or_default(), u.port_or_known_default().unwrap_or_default());
+        let host = format!(
+            "{}:{}",
+            u.host_str().unwrap_or_default(),
+            u.port_or_known_default().unwrap_or_default()
+        );
         let now = Instant::now();
         let turn = {
-            let mut due = self.due.lock().expect("no holder panics");
+            let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
             let at = due.entry(host).or_insert(now);
             let turn = (*at).max(now);
             if until.is_some_and(|d| turn >= d) {
@@ -217,6 +280,10 @@ impl Pace {
             *at = turn + apart;
             turn
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the wait is the rate limit itself"
+        )]
         thread::sleep(turn.saturating_duration_since(now));
         true
     }
@@ -260,7 +327,10 @@ const CACHE: usize = 128 << 20;
 impl Client {
     pub fn new(options: Options) -> Result<Self, String> {
         let proxy = match &options.proxy {
-            Some(p) => Some(Proxy::new(p).map_err(|_| "want an http, https, socks5 or socks5h URL".to_owned())?),
+            Some(p) => Some(
+                Proxy::new(p)
+                    .map_err(|_| "want an http, https, socks5 or socks5h URL".to_owned())?,
+            ),
             None => Proxy::try_from_env(),
         };
         let pins = Arc::new(Pins::default());
@@ -271,22 +341,50 @@ impl Client {
                 .max_redirects(0)
                 .max_redirects_will_error(false)
                 .max_idle_connections_per_host(4)
-                .tls_config(TlsConfig::builder().disable_verification(options.insecure).build())
+                .tls_config(
+                    TlsConfig::builder()
+                        .disable_verification(options.insecure)
+                        .build(),
+                )
                 .build()
         };
-        let relay = proxy.as_ref().filter(|p| p.uri().scheme_str() == Some("http")).map(|p| {
-            let to = ToProxy { pins: pins.clone(), host: p.host().to_owned(), port: p.port() };
-            let signed = p.username().map(|u| {
-                let pair = format!("{}:{}", percent(u), percent(p.password().unwrap_or_default()));
-                format!("Basic {}", base64(pair.as_bytes()))
+        let relay = proxy
+            .as_ref()
+            .filter(|p| p.uri().scheme_str() == Some("http"))
+            .map(|p| {
+                let to = ToProxy {
+                    pins: pins.clone(),
+                    host: p.host().to_owned(),
+                    port: p.port(),
+                };
+                let signed = p.username().map(|u| {
+                    let pair = format!(
+                        "{}:{}",
+                        percent(u),
+                        percent(p.password().unwrap_or_default())
+                    );
+                    format!("Basic {}", base64(pair.as_bytes()))
+                });
+                let agent =
+                    Agent::with_parts(config(None), DefaultConnector::default().chain(Whole), to);
+                Relay {
+                    agent,
+                    proxy: p.clone(),
+                    signed,
+                }
             });
-            let agent = Agent::with_parts(config(None), DefaultConnector::default().chain(Whole), to);
-            Relay { agent, proxy: p.clone(), signed }
-        });
         let agent = |guarded| {
             let config = config(proxy.clone());
             let named = proxy.as_ref().map(|p| (p.host().to_owned(), p.port()));
-            Agent::with_parts(config, DefaultConnector::default(), Pinned { pins: pins.clone(), guarded, proxy: named })
+            Agent::with_parts(
+                config,
+                DefaultConnector::default(),
+                Pinned {
+                    pins: pins.clone(),
+                    guarded,
+                    proxy: named,
+                },
+            )
         };
         Ok(Self {
             guarded: agent(true),
@@ -329,12 +427,26 @@ impl Client {
 
     /// Fetches a script for a page, or the page itself, within a number of
     /// requests, redirects included. Gives how many were made.
-    pub fn get(&self, rules: &Rules, u: &Url, limit: usize, allowed: usize, page: bool) -> (usize, Result<Got, Error>) {
+    pub fn get(
+        &self,
+        rules: &Rules,
+        u: &Url,
+        limit: usize,
+        allowed: usize,
+        page: bool,
+    ) -> (usize, Result<Got, Error>) {
         if allowed == 0 {
             return (0, Err(Error::Spent));
         }
         let key = (u.as_str().to_owned(), rules.trusted(u), rules.private);
-        if !page && let Some(got) = self.cache.lock().expect("no holder panics").kept.get(&key) {
+        if !page
+            && let Some(got) = self
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .kept
+                .get(&key)
+        {
             let mut got = got.clone();
             if got.text.len() > limit {
                 got.text = cut(&got.text, limit).into();
@@ -351,7 +463,7 @@ impl Client {
             // what one page's budget cut short is not what the next would read
             && (!got.truncated || limit >= self.options.max_script)
         {
-            let mut cache = self.cache.lock().expect("no holder panics");
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             if cache.size + got.text.len() <= CACHE && !cache.kept.contains_key(&key) {
                 cache.size += got.text.len();
                 cache.kept.insert(key, got.clone());
@@ -371,7 +483,11 @@ impl Client {
     ) -> Result<Got, Error> {
         let mut at = from.clone();
         // a page's own address decides where it may lead
-        let private = if page { self.reaches_private(&at)? } else { rules.private };
+        let private = if page {
+            self.reaches_private(&at)?
+        } else {
+            rules.private
+        };
         loop {
             if !private && private_host(&at) {
                 return Err(Error::Private);
@@ -379,7 +495,10 @@ impl Client {
             if *asked >= allowed {
                 return Err(Error::Spent);
             }
-            if !self.pace.wait(&at, self.options.apart, self.options.deadline) {
+            if !self
+                .pace
+                .wait(&at, self.options.apart, self.options.deadline)
+            {
                 return Err(Error::Late);
             }
             *asked += 1;
@@ -389,14 +508,20 @@ impl Client {
                 && let Some(to) = res.headers().get("location")
             {
                 let to = String::from_utf8_lossy(to.as_bytes()).into_owned();
-                let Ok(mut to) = at.join(&to) else { return Err(Error::Other(format!("redirect to {to:?}"))) };
+                let Ok(mut to) = at.join(&to) else {
+                    return Err(Error::Other(format!("redirect to {to:?}")));
+                };
                 if to.fragment().is_none() {
                     to.set_fragment(at.fragment());
                 }
                 if *asked > REDIRECTS {
                     return Err(Error::Other("too many redirects".into()));
                 }
-                if if page { !rules.may_lead(&to) } else { !rules.in_scope(&to) } {
+                if if page {
+                    !rules.may_lead(&to)
+                } else {
+                    !rules.in_scope(&to)
+                } {
                     return Err(Error::OutOfScope(shown(&to)));
                 }
                 at = to;
@@ -405,10 +530,15 @@ impl Client {
             if !status.is_success() {
                 return Err(Error::Other(status.to_string()));
             }
-            let kind = res.headers().get("content-type").map(|v| v.as_bytes().to_ascii_lowercase()).unwrap_or_default();
+            let kind = res
+                .headers()
+                .get("content-type")
+                .map_or_else(Vec::new, |v| v.as_bytes().to_ascii_lowercase());
             let mut body = Vec::new();
             let mut reader = res.body_mut().as_reader().take(limit as u64 + 1);
-            reader.read_to_end(&mut body).map_err(|e| Error::Other(e.to_string()))?;
+            reader
+                .read_to_end(&mut body)
+                .map_err(|e| Error::Other(e.to_string()))?;
             let truncated = body.len() > limit;
             body.truncate(limit);
             if !page && is_html(&kind, &body) {
@@ -419,18 +549,38 @@ impl Client {
                 Ok(s) => s.into(),
                 Err(e) => String::from_utf8_lossy(e.as_bytes()).into(),
             };
-            let private = if page { self.reaches_private(&at)? } else { private };
-            return Ok(Got { text, at, truncated, private });
+            let private = if page {
+                self.reaches_private(&at)?
+            } else {
+                private
+            };
+            return Ok(Got {
+                text,
+                at,
+                truncated,
+                private,
+            });
         }
     }
 
-    fn ask(&self, rules: &Rules, at: &Url, private: bool) -> Result<ureq::http::Response<ureq::Body>, Error> {
+    fn ask(
+        &self,
+        rules: &Rules,
+        at: &Url,
+        private: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>, Error> {
         let mut bare = at.clone();
         let _ = bare.set_username("");
         let _ = bare.set_password(None);
         bare.set_fragment(None);
-        let uri: Uri = bare.as_str().parse().map_err(|_| Error::Other("not an address that can be asked".into()))?;
-        let relay = self.relay.as_ref().filter(|r| at.scheme() == "http" && !r.proxy.is_no_proxy(&uri));
+        let uri: Uri = bare
+            .as_str()
+            .parse()
+            .map_err(|_| Error::Other("not an address that can be asked".into()))?;
+        let relay = self
+            .relay
+            .as_ref()
+            .filter(|r| at.scheme() == "http" && !r.proxy.is_no_proxy(&uri));
         let agent = match relay {
             Some(r) => &r.agent,
             None if private => &self.open,
@@ -451,7 +601,10 @@ impl Client {
             if !signed && !at.username().is_empty() {
                 let user = percent(at.username());
                 let pass = percent(at.password().unwrap_or_default());
-                req = req.header("authorization", format!("Basic {}", base64(format!("{user}:{pass}").as_bytes())));
+                req = req.header(
+                    "authorization",
+                    format!("Basic {}", base64(format!("{user}:{pass}").as_bytes())),
+                );
             }
         }
         if let Some(host) = &self.options.host
@@ -463,12 +616,16 @@ impl Client {
             req = req.header("user-agent", &self.options.user_agent);
         }
         let left = self.left()?;
-        req.config().timeout_global(Some(left)).build().call().map_err(|e| match e {
-            ureq::Error::Other(e) if e.downcast_ref::<Error>().is_some() => Error::Private,
-            ureq::Error::Timeout(_) if self.left().is_err() => Error::Late,
-            ureq::Error::Timeout(_) => Error::Other(format!("no answer within {left:.0?}")),
-            e => Error::Other(e.to_string()),
-        })
+        req.config()
+            .timeout_global(Some(left))
+            .build()
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Other(e) if e.downcast_ref::<Error>().is_some() => Error::Private,
+                ureq::Error::Timeout(_) if self.left().is_err() => Error::Late,
+                ureq::Error::Timeout(_) => Error::Other(format!("no answer within {left:.0?}")),
+                e => Error::Other(e.to_string()),
+            })
     }
 }
 
@@ -491,7 +648,10 @@ fn is_html(kind: &[u8], body: &[u8]) -> bool {
     if memchr::memmem::find(kind, b"text/html").is_some() {
         return true;
     }
-    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body).trim_ascii_start();
+    let body = body
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(body)
+        .trim_ascii_start();
     body.starts_with(b"<") && !body.starts_with(b"<!--")
 }
 
@@ -500,7 +660,10 @@ fn percent(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
         out.push(hex.unwrap_or(b[i]));
         i += if hex.is_some() { 3 } else { 1 };
     }
@@ -511,9 +674,15 @@ fn base64(b: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
-        let n = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+        let n = u32::from(c[0]) << 16
+            | u32::from(*c.get(1).unwrap_or(&0)) << 8
+            | u32::from(*c.get(2).unwrap_or(&0));
         for i in 0..4 {
-            out.push(if i <= c.len() { DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            out.push(if i <= c.len() {
+                DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
         }
     }
     out
@@ -528,21 +697,27 @@ pub struct Slots {
 impl Slots {
     #[must_use]
     pub fn new(n: usize) -> Self {
-        Self { free: Mutex::new(n), freed: Condvar::new() }
+        Self {
+            free: Mutex::new(n),
+            freed: Condvar::new(),
+        }
     }
 
     pub fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Back<'a>(&'a Slots);
         impl Drop for Back<'_> {
             fn drop(&mut self) {
-                *self.0.free.lock().expect("no holder panics") += 1;
+                *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
                 self.0.freed.notify_one();
             }
         }
         {
-            let mut free = self.free.lock().expect("no holder panics");
+            let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
             while *free == 0 {
-                free = self.freed.wait(free).expect("no holder panics");
+                free = self
+                    .freed
+                    .wait(free)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
             *free -= 1;
         }
@@ -558,7 +733,7 @@ mod tests {
     #[test]
     fn base64_is_padded() {
         assert_eq!(
-            ["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())),
+            ["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), // spellchecker:disable-line
             ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]
         );
     }
@@ -568,11 +743,23 @@ mod tests {
         // by its form `localtest` could be public; what it resolves to is not
         let pins = Arc::new(Pins::default());
         let at: Arc<[SocketAddr]> = Arc::new(["127.0.0.1:80".parse().unwrap()]);
-        pins.known.lock().unwrap().insert(("a.example.com".into(), 80), at);
+        pins.known
+            .lock()
+            .unwrap()
+            .insert(("a.example.com".into(), 80), at);
         let ask = |guarded| {
-            let r = Pinned { pins: pins.clone(), guarded, proxy: None };
+            let r = Pinned {
+                pins: pins.clone(),
+                guarded,
+                proxy: None,
+            };
             let agent = Agent::with_parts(Config::default(), DefaultConnector::default(), r);
-            agent.get("http://a.example.com/").config().timeout_global(Some(Duration::from_secs(1))).build().call()
+            agent
+                .get("http://a.example.com/")
+                .config()
+                .timeout_global(Some(Duration::from_secs(1)))
+                .build()
+                .call()
         };
         let refused = |r: Result<_, ureq::Error>| matches!(r, Err(ureq::Error::Other(e)) if matches!(e.downcast_ref(), Some(Error::Private)));
         assert!(refused(ask(true)));
