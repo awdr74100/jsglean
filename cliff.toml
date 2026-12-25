@@ -1,0 +1,74 @@
+# git-cliff: CHANGELOG.md from Conventional Commits, each entry linked to its
+# pull request - read from the "(#123)" a squash merge ends its title with -
+# or, committed straight to main, its commit. Contributors are named by their
+# GitHub account, which needs a token: release.sh borrows the gh CLI's.
+
+[remote.github]
+owner = "awdr74100"
+repo = "jsglean"
+
+[changelog]
+header = "# Changelog\n"
+body = """
+{% if version %}
+## {{ version }}
+{% if previous.version %}
+[compare changes](https://github.com/awdr74100/jsglean/compare/{{ previous.version }}...{{ version }})
+{% endif %}\
+{% else %}
+## Unreleased
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+
+{% for commit in commits %}\
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | split(pat=" (#") | first | upper_first }}\
+{% if commit.links %} ([{{ commit.links[0].text }}]({{ commit.links[0].href }}))\
+{% else %} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/awdr74100/jsglean/commit/{{ commit.id }})){% endif %}
+{% endfor %}\
+{% endfor %}
+### ❤️ Contributors
+
+{% for commit in commits | unique(attribute="author.name") %}{% if "[bot]" not in commit.author.name %}\
+{% if commit.remote.username %}\
+- {{ commit.author.name }} ([@{{ commit.remote.username }}](https://github.com/{{ commit.remote.username }}))
+{% else %}\
+- {{ commit.author.name }}
+{% endif %}{% endif %}{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+split_commits = false
+protect_breaking_commits = true
+tag_pattern = "v[0-9].*"
+sort_commits = "oldest"
+# a squash merge's "(#123)" becomes the entry's link; the template leaves it
+# out of the subject
+link_parsers = [
+  { pattern = '(?m)\(#([0-9]+)\)$', text = "#$1", href = "https://github.com/awdr74100/jsglean/pull/$1" },
+]
+commit_parsers = [
+  { message = "^chore\\(release\\)", skip = true },
+  { field = "breaking", pattern = "true", group = "<!-- 00 -->⚠️ Breaking Changes" },
+  { message = "^(fix|chore)\\(deps\\)", group = "<!-- 07 -->📦 Dependencies" },
+  { message = "^feat", group = "<!-- 01 -->🚀 Enhancements" },
+  { message = "^fix", group = "<!-- 02 -->🩹 Fixes" },
+  { message = "^perf", group = "<!-- 03 -->🔥 Performance" },
+  { message = "^refactor", group = "<!-- 04 -->💅 Refactors" },
+  { message = "^docs", group = "<!-- 05 -->📖 Documentation" },
+  { message = "^build", group = "<!-- 06 -->📦 Build" },
+  { message = "^chore", group = "<!-- 08 -->🏡 Chore" },
+  { message = "^test", group = "<!-- 09 -->✅ Tests" },
+  { message = "^style", group = "<!-- 10 -->🎨 Styles" },
+  { message = "^ci", group = "<!-- 11 -->🤖 CI" },
+]
+
+[bump]
+# Before 1.0 nothing is promised: a feature or a breaking change bumps the
+# minor, a fix the patch. 1.0.0 is chosen by hand, never inferred.
+features_always_bump_minor = true
+breaking_always_bump_major = false
+initial_tag = "v0.1.0"

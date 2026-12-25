@@ -27,3 +27,7 @@ test:
 # Writes what is read now into tests/fixtures/cases.jsonl. Read the difference.
 bless:
     JSGLEAN_BLESS=1 cargo test --release --locked --test conformance
+
+# Cut a release (maintainers): asks for the version, and before pushing.
+release:
+    scripts/release.sh

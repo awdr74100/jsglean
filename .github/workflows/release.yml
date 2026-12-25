@@ -1,0 +1,153 @@
+name: Release
+
+# Started by the tag scripts/release.sh makes and you push. Each platform's
+# binary is built and run on a machine of its own kind; then all go into a draft
+# release, where they were built is attested, and only then is it published.
+#
+# A pull request that touches the build, or a run started by hand, builds and
+# runs every binary and publishes nothing.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # No cache here: a shared cache restored into a job that publishes is a way
+  # to poison a release.
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl, linked whole: one file runs on any distribution, in any
+          # container, however old its C library
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-pc-windows-msvc, os: windows-2022 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    env:
+      TARGET: ${{ matrix.target }}
+      # no Visual C++ runtime to install first
+      RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test "$TAG" = "v$(cargo pkgid | sed 's/.*[#@]//')"
+
+      - name: Install the musl compiler
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+
+      # The same tests, on the binary that ships.
+      - run: cargo test --release --locked --target "$TARGET"
+
+      - name: Check that it stands alone
+        if: contains(matrix.target, 'musl')
+        run: |
+          file "target/$TARGET/release/jsglean"
+          docker run --rm -v "$PWD/target/$TARGET/release:/b:ro" alpine:3 /b/jsglean -version
+          docker run --rm -v "$PWD/target/$TARGET/release:/b:ro" debian:oldoldstable-slim /b/jsglean -version
+
+      - name: Pack
+        run: |
+          version=$(cargo pkgid | sed 's/.*[#@]//')
+          name="jsglean-$version-$TARGET"
+          mkdir "$name"
+          cp LICENSE README.md "$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/jsglean.exe" "$name/"
+            7z a "$name.zip" "./$name/*" >/dev/null
+          else
+            cp "target/$TARGET/release/jsglean" "$name/"
+            tar czf "$name.tar.gz" -C "$name" jsglean LICENSE README.md
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jsglean-${{ matrix.target }}
+          path: |
+            jsglean-*.tar.gz
+            jsglean-*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release and its files
+      id-token: write # build provenance
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # git-cliff reads the history back to the last tag
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sum the files
+        working-directory: dist
+        run: |
+          test "$(find . -name 'jsglean-*' | wc -l)" -eq 6
+          sha256sum jsglean-* > checksums.txt
+          cat checksums.txt
+
+      - name: Write the release notes
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          args: --latest --strip all
+        env:
+          OUTPUT: ${{ runner.temp }}/notes.md
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt
+
+      - name: Publish the release
+        run: |
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" dist/*
+          gh release edit "$TAG" --draft=false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}

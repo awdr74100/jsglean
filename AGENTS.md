@@ -129,6 +129,18 @@ Known and accepted for now; a general fix is welcome.
 - More than 64 MB of scripts on disk are read in parts, and calls between the
   parts are not followed (`TOGETHER` in `cli/main.rs`).
 
+## Releasing
+
+`just release` runs `scripts/release.sh`, for maintainers at a terminal: it
+offers the version git-cliff infers, runs `just check`, writes the version and
+`CHANGELOG.md`, commits, tags, and asks before pushing. The tag starts
+`release.yml`: six targets, each built and tested on a machine of its own kind
+(Linux as static musl binaries), summed, attested, published together. Run that
+workflow by hand to build them all and publish nothing.
+
+`CHANGELOG.md` is written from commits by git-cliff (`cliff.toml`). Do not edit
+the section of a release that is not out yet.
+
 ## Conventions
 
 - Comments are short and say why, not what.
